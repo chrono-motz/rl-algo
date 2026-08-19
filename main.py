@@ -182,19 +182,15 @@ def parse_args():
     bvb_parser.add_argument("--board-size", "-n", type=int, default=5,
                             help="Board size N (default: 5)")
     bvb_parser.add_argument("--model1", type=str, required=True,
-                            help="Checkpoint for Player X (top-bottom)")
+                            help="Checkpoint for Model 1")
     bvb_parser.add_argument("--model2", type=str, required=True,
-                            help="Checkpoint for Player O (left-right)")
+                            help="Checkpoint for Model 2")
     bvb_parser.add_argument("--particles", type=int, default=128,
                             help="Particles for search (default: 128)")
     bvb_parser.add_argument("--batches", type=int, default=16,
                             help="Simulation batches per move (default: 16)")
     bvb_parser.add_argument("--device", type=str, default="auto",
                             help="Device: auto/cuda/cpu (default: auto)")
-    bvb_parser.add_argument("--num-games", "-g", type=int, default=10,
-                            help="Number of games to play (default: 10)")
-    bvb_parser.add_argument("--swap", action="store_true", default=False,
-                            help="Also play with swapped sides (doubles total games)")
     bvb_parser.add_argument("--verbose", "-v", action="store_true", default=False,
                             help="Show board state after each move")
     bvb_parser.add_argument("--show-thinking", "-t", action="store_true", default=False,
@@ -322,83 +318,81 @@ def cmd_play(args):
 
 # ── Bot-vs-Bot Command ──────────────────────────────────────────────────────
 
-def _play_match(
-    model_x, model_o, config: Config, device: str, num_games: int,
-    label_x: str, label_o: str, verbose: bool, show_thinking: bool,
+def _play_single_game(
+    state: HexState, model_for_player: dict, labels: dict,
+    config: Config, device: str, verbose: bool, show_thinking: bool,
+    game_label: str = "",
 ):
     """
-    Play a set of games between two models. Returns (x_wins, o_wins, game_lengths).
-    model_x plays as X (Player 0, top-bottom).
-    model_o plays as O (Player 1, left-right).
-    Move selection is always greedy (argmax of search policy).
+    Play a single game from a given state to completion.
+
+    Args:
+        state: The starting HexState (can be mid-game).
+        model_for_player: {0: model_obj, 1: model_obj} mapping player index to model.
+        labels: {0: str, 1: str} mapping player index to display label.
+        config: Search hyperparameters.
+        device: Torch device.
+        verbose: Show moves.
+        show_thinking: Show detailed analysis.
+        game_label: Header label for verbose output.
+
+    Returns:
+        (winner_player_index, num_moves_played)
     """
     n = config.board_size
-    game = HexGame(n)
-    models = {0: model_x, 1: model_o}
-    labels = {0: label_x, 1: label_o}
+    move_count = 0
 
-    x_wins = 0
-    o_wins = 0
-    game_lengths = []
+    if verbose and game_label:
+        print(f"{'─'*55}")
+        print(f"  {game_label}")
+        print(f"{'─'*55}")
 
-    for g in range(1, num_games + 1):
-        state = game.initial_state()
-        move_count = 0
+    while not state.is_terminal():
+        current_model = model_for_player[state.current_player]
+        root, policy = run_ai_search(state, current_model, config, device)
 
-        if verbose:
-            print(f"{'─'*50}")
-            print(f"  Game {g}/{num_games}  —  X={label_x}  vs  O={label_o}")
-            print(f"{'─'*50}")
-
-        while not state.is_terminal():
-            current_model = models[state.current_player]
-            root, policy = run_ai_search(state, current_model, config, device)
-
-            if show_thinking:
-                player_sym = 'X' if state.current_player == 0 else 'O'
-                model_label = labels[state.current_player]
-                print(f"\n  [{player_sym} ({model_label}) — move {move_count + 1}]")
-                print(state)
-                print_thinking(root, policy, n)
-
-            # Greedy action selection (argmax)
-            action = int(np.argmax(policy))
-            r, c = divmod(action, n)
-            move_count += 1
-
-            if verbose and not show_thinking:
-                player_sym = 'X' if state.current_player == 0 else 'O'
-                model_label = labels[state.current_player]
-                print(f"  Move {move_count}: {player_sym} ({model_label}) plays ({r},{c})")
-
-            state = state.apply(action)
-
-        winner = 1 - state.current_player
-        game_lengths.append(move_count)
-        winner_sym = 'X' if winner == 0 else 'O'
-        winner_label = labels[winner]
-
-        if winner == 0:
-            x_wins += 1
-        else:
-            o_wins += 1
-
-        if verbose:
-            print()
+        if show_thinking:
+            player_sym = 'X' if state.current_player == 0 else 'O'
+            model_label = labels[state.current_player]
+            print(f"\n  [{player_sym} ({model_label}) — move {move_count + 1}]")
             print(state)
-            print(f"  → {winner_sym} ({winner_label}) wins in {move_count} moves\n")
-        else:
-            print(f"  Game {g:>3d}/{num_games}: {winner_sym} ({winner_label}) wins in {move_count} moves")
+            print_thinking(root, policy, n)
 
-    return x_wins, o_wins, game_lengths
+        # Greedy action selection
+        action = int(np.argmax(policy))
+        r, c = divmod(action, n)
+        move_count += 1
+
+        if verbose and not show_thinking:
+            player_sym = 'X' if state.current_player == 0 else 'O'
+            model_label = labels[state.current_player]
+            print(f"  Move {move_count}: {player_sym} ({model_label}) plays ({r},{c})")
+
+        state = state.apply(action)
+
+    winner = 1 - state.current_player
+
+    if verbose:
+        print()
+        print(state)
+        winner_sym = 'X' if winner == 0 else 'O'
+        print(f"  → {winner_sym} ({labels[winner]}) wins in {move_count} moves\n")
+
+    return winner, move_count
 
 
 def cmd_bot_vs_bot(args):
-    """Pit two models against each other over multiple games."""
+    """
+    Pit two models against each other using opening-based evaluation.
+
+    For an N×N board, there are N² possible first moves. For each opening
+    (state after one move), two games are played with the models swapped.
+    This eliminates first-player advantage and ensures a fair comparison.
+
+    Total games = 2 × N².
+    """
     config = build_config(args)
     device = config.resolve_device()
-    num_games = args.num_games
-    do_swap = args.swap
     verbose = args.verbose or args.show_thinking
     show_thinking = args.show_thinking
 
@@ -409,54 +403,87 @@ def cmd_bot_vs_bot(args):
     model1 = load_model(m1_path, config, device)
     model2 = load_model(m2_path, config, device)
 
-    # Short labels for display
     m1_label = os.path.basename(m1_path)
     m2_label = os.path.basename(m2_path)
 
-    total_games = num_games * (2 if do_swap else 1)
+    num_openings = n * n
+    total_games = 2 * num_openings
 
     print(f"\n{'='*60}")
     print(f"  Model 1: {m1_label}")
     print(f"  Model 2: {m2_label}")
     print(f"  Board:   {n}×{n} Hex")
-    print(f"  Games:   {num_games} per side" if do_swap else f"  Games:   {num_games}")
+    print(f"  Method:  Opening-based (N²={num_openings} openings × 2 sides)")
+    print(f"  Total:   {total_games} games")
     print(f"  Search:  V={config.num_particles}, B={config.num_batches}")
     print(f"  Select:  greedy (argmax)")
     print(f"{'='*60}")
 
-    # ── Round 1: Model1 as X, Model2 as O ────────────────────────────────
-    print(f"\n  ▶ Round 1: {m1_label} (X) vs {m2_label} (O)\n")
-    r1_m1_wins, r1_m2_wins, r1_lengths = _play_match(
-        model1, model2, config, device, num_games,
-        m1_label, m2_label, verbose, show_thinking,
-    )
+    game = HexGame(n)
+    m1_wins = 0
+    m2_wins = 0
+    all_lengths = []
+    game_num = 0
 
-    # ── Round 2 (optional): Model2 as X, Model1 as O ─────────────────────
-    r2_m2_wins = 0
-    r2_m1_wins = 0
-    r2_lengths = []
+    for opening_action in range(num_openings):
+        r_open, c_open = divmod(opening_action, n)
 
-    if do_swap:
-        print(f"\n  ▶ Round 2: {m2_label} (X) vs {m1_label} (O)\n")
-        r2_m2_wins, r2_m1_wins, r2_lengths = _play_match(
-            model2, model1, config, device, num_games,
-            m2_label, m1_label, verbose, show_thinking,
+        # Create the opening position: Player 0 (X) has placed one stone
+        opening_state = game.initial_state().apply(opening_action)
+        # Now it's Player 1's turn to move
+
+        if verbose:
+            print(f"\n  ══ Opening ({r_open},{c_open}) ══════════════════════════════════════")
+
+        # ── Game A: Model1=X(placed opener), Model2=O(to move) ────────
+        game_num += 1
+        winner_a, length_a = _play_single_game(
+            state=opening_state,
+            model_for_player={0: model1, 1: model2},
+            labels={0: m1_label, 1: m2_label},
+            config=config, device=device,
+            verbose=verbose, show_thinking=show_thinking,
+            game_label=f"Game {game_num}/{total_games}: {m1_label}(X) vs {m2_label}(O)  |  opening=({r_open},{c_open})",
         )
+        all_lengths.append(length_a)
+        if winner_a == 0:
+            m1_wins += 1
+        else:
+            m2_wins += 1
 
-    # ── Overall Summary ──────────────────────────────────────────────────
-    m1_total_wins = r1_m1_wins + r2_m1_wins
-    m2_total_wins = r1_m2_wins + r2_m2_wins
-    all_lengths = r1_lengths + r2_lengths
+        if not verbose:
+            w_label = m1_label if winner_a == 0 else m2_label
+            print(f"  Game {game_num:>3d}/{total_games}  open=({r_open},{c_open})  "
+                  f"{m1_label}(X) vs {m2_label}(O)  → {w_label} wins  ({length_a} moves)")
 
+        # ── Game B: Model2=X(placed opener), Model1=O(to move) ────────
+        game_num += 1
+        winner_b, length_b = _play_single_game(
+            state=opening_state,
+            model_for_player={0: model2, 1: model1},
+            labels={0: m2_label, 1: m1_label},
+            config=config, device=device,
+            verbose=verbose, show_thinking=show_thinking,
+            game_label=f"Game {game_num}/{total_games}: {m2_label}(X) vs {m1_label}(O)  |  opening=({r_open},{c_open})",
+        )
+        all_lengths.append(length_b)
+        if winner_b == 0:
+            m2_wins += 1
+        else:
+            m1_wins += 1
+
+        if not verbose:
+            w_label = m2_label if winner_b == 0 else m1_label
+            print(f"  Game {game_num:>3d}/{total_games}  open=({r_open},{c_open})  "
+                  f"{m2_label}(X) vs {m1_label}(O)  → {w_label} wins  ({length_b} moves)")
+
+    # ── Summary ──────────────────────────────────────────────────────────
     print(f"\n{'='*60}")
     print(f"  RESULTS: {total_games} games on {n}×{n} Hex")
+    print(f"  ({num_openings} openings × 2 sides)")
     print(f"{'='*60}")
-    print(f"  {m1_label:>30s}:  {m1_total_wins:>3d} wins  ({m1_total_wins/total_games:>6.1%})")
-    print(f"  {m2_label:>30s}:  {m2_total_wins:>3d} wins  ({m2_total_wins/total_games:>6.1%})")
-    if do_swap:
-        print(f"  ── Breakdown ──")
-        print(f"    Round 1 ({m1_label} as X): {r1_m1_wins}-{r1_m2_wins}")
-        print(f"    Round 2 ({m2_label} as X): {r2_m2_wins}-{r2_m1_wins}")
+    print(f"  {m1_label:>30s}:  {m1_wins:>3d} wins  ({m1_wins/total_games:>6.1%})")
+    print(f"  {m2_label:>30s}:  {m2_wins:>3d} wins  ({m2_wins/total_games:>6.1%})")
     print(f"  Avg game length: {np.mean(all_lengths):.1f} moves")
     print(f"{'='*60}\n")
 
