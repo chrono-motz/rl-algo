@@ -67,7 +67,7 @@ def route_particles(
     # ── Terminal: no children to route to ────────────────────────────────
     if node.is_terminal:
         node.visits += V
-        return
+        return V
 
     # ── Uninstantiated: queue for neural network evaluation ──────────────
     #only for root
