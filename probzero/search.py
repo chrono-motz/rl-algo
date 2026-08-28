@@ -62,13 +62,15 @@ def route_particles(
     if V <= 0:
         return
 
-    node.visits += V
+    vol = 0
 
     # ── Terminal: no children to route to ────────────────────────────────
     if node.is_terminal:
+        node.visits += V
         return
 
     # ── Uninstantiated: queue for neural network evaluation ──────────────
+    #only for root
     if not node.is_instantiated:
         # Don't add duplicates to the eval queue
         # The node will be evaluated when the batch runs
@@ -96,11 +98,17 @@ def route_particles(
     dist_actions = explored.copy()
     dist_probs = [prior[a] for a in explored]
 
-    if P_bucket > 0:
-        dist_probs.append(P_bucket)
-    elif not explored:
-        # All actions explored, no bucket needed, but we should have explored
-        return
+    # child_values = [-node.children[a].v for a in explored]
+    # dist_probs = softmax(np.array(child_values, dtype=np.float64) / max(tau, 1e-8)) * sum(prior[a] for a in explored)
+
+    # dist_probs = dist_probs.tolist()
+    dist_probs.append(P_bucket)
+
+    # if P_bucket > 0:
+    #     dist_probs.append(P_bucket)
+    # elif not explored:
+    #     # All actions explored, no bucket needed, but we should have explored
+    #     return
 
     dist_probs = np.array(dist_probs, dtype=np.float64)
 
@@ -126,12 +134,12 @@ def route_particles(
         if assignments[i] > 0:
             V_explored[action] = int(assignments[i])
 
-    V_bucket = int(assignments[-1]) if P_bucket > 0 else 0
+    V_bucket = int(assignments[-1])
 
     # ── Route particles to explored children ─────────────────────────────
     for action, v_count in V_explored.items():
         if v_count > 0 and action in node.children:
-            route_particles(
+            vol += route_particles(
                 node.children[action], v_count,
                 transposition_table, eval_queue, tau
             )
@@ -144,8 +152,13 @@ def route_particles(
         # Pop the top V_bucket actions
         to_expand = sorted_unexplored[:V_bucket]
 
+        vol += len(to_expand)
+
         for action in to_expand:
             expand_and_queue(node, action, transposition_table, eval_queue)
+
+    node.visits += vol
+    return vol
 
 
 # ── Section S2: DAG Expansion ────────────────────────────────────────────────
@@ -168,28 +181,30 @@ def expand_and_queue(
         transposition_table: Global hash → SearchNode mapping.
         eval_queue: Queue of nodes needing NN evaluation.
     """
-    child_state = parent.state.apply(action)
-    h = child_state.hash()
+    # child_state = parent.state.apply(action)
+    # h = child_state.hash()
 
-    if h in transposition_table:
-        # Transposition: reuse existing node
-        target = transposition_table[h]
-        if parent not in target.parents:
-            target.parents.append(parent)
-        parent.children[action] = target
-    else:
-        # Novel state: create new node
-        new_node = SearchNode(child_state)
-        new_node.parents.append(parent)
-        transposition_table[h] = new_node
-        parent.children[action] = new_node
+    # if h in transposition_table:
+    #     # Transposition: reuse existing node
+    #     target = transposition_table[h]
+    #     if parent not in target.parents:
+    #         target.parents.append(parent)
+    #     parent.children[action] = target
+    # else:
+    #     # Novel state: create new node
+    #     new_node = SearchNode(child_state)
+    #     new_node.parents.append(parent)
+    #     transposition_table[h] = new_node
+    #     parent.children[action] = new_node
 
-        # Queue for neural network evaluation (unless terminal)
-        if new_node.is_terminal:
-            # Terminal nodes get hardcoded logits — handled in batch coordinator
-            eval_queue.append(new_node)
-        else:
-            eval_queue.append(new_node)
+    #     # Queue for neural network evaluation (unless terminal)
+    #     if new_node.is_terminal:
+    #         # Terminal nodes get hardcoded logits — handled in batch coordinator
+    #         eval_queue.append(new_node)
+    #     else:
+    #         eval_queue.append(new_node)
+
+    eval_queue.append(parent.children[action])  # Queue for NN evaluation (handled in batch coordinator6)
 
 
 # ── Phase 2: Search Value Backpropagation ────────────────────────────────────
@@ -223,7 +238,11 @@ def backpropagate_search(
         return
 
     # Recurse into children first (bottom-up)
-    for action, child in node.children.items():
+    # for action, child in node.children.items():
+    #     backpropagate_search(child, tau, visited)
+
+    for action in node.explored_actions:
+        child = node.children[action]
         backpropagate_search(child, tau, visited)
 
     explored = node.explored_actions
@@ -322,6 +341,7 @@ def execute_simulation_batch(
             node.v_net = logit
             node.is_instantiated = True
             node.on_terminal_path = True
+            node.visits = 1
 
             # Mark ancestors as on terminal path
             _propagate_terminal_flag(node)
@@ -361,6 +381,21 @@ def execute_simulation_batch(
 
             node.prior = softmax(masked_logits)
             node.is_instantiated = True
+            node.visits = 1
+            for action in legal:
+                child_state = node.state.apply(action)  # Ensure child states are cached
+                h = child_state.hash()
+                if h in transposition_table:
+                    child_node = transposition_table[h]
+                    if node not in child_node.parents:
+                        child_node.parents.append(node)
+                    node.children[action] = child_node
+                else:
+                    child_node = SearchNode(child_state)
+                    child_node.parents.append(node)
+                    transposition_table[h] = child_node
+                    node.children[action] = child_node
+
 
     # 5. Bottom-up backpropagation
     backpropagate_search(root, tau)

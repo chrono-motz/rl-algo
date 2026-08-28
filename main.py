@@ -451,7 +451,7 @@ def cmd_bot_vs_bot(args):
         else:
             m2_wins += 1
 
-        if not verbose:
+        if verbose:
             w_label = m1_label if winner_a == 0 else m2_label
             print(f"  Game {game_num:>3d}/{total_games}  open=({r_open},{c_open})  "
                   f"{m1_label}(X) vs {m2_label}(O)  → {w_label} wins  ({length_a} moves)")
@@ -472,7 +472,7 @@ def cmd_bot_vs_bot(args):
         else:
             m1_wins += 1
 
-        if not verbose:
+        if verbose:
             w_label = m2_label if winner_b == 0 else m1_label
             print(f"  Game {game_num:>3d}/{total_games}  open=({r_open},{c_open})  "
                   f"{m2_label}(X) vs {m1_label}(O)  → {w_label} wins  ({length_b} moves)")

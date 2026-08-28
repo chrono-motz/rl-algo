@@ -69,7 +69,12 @@ def compute_target_outcomes(
         return
 
     # Recurse into children on terminal paths (bottom-up)
-    for action, child in node.children.items():
+    # for action, child in node.children.items():
+    #     if child.on_terminal_path:
+    #         compute_target_outcomes(child, tau, visited)
+
+    for action in node.explored_actions:
+        child = node.children[action]
         if child.on_terminal_path:
             compute_target_outcomes(child, tau, visited)
 
@@ -87,7 +92,7 @@ def compute_target_outcomes(
     # ── Derive weights using heuristic search values v ───────────────────
     # Use ALL explored children for weighting (same as backprop)
     child_values = np.array(
-        [node.children[a].v for a in explored], dtype=np.float64
+        [node.children[a].v for a in terminal_children], dtype=np.float64
     )
     weight_logits = -child_values / max(tau, 1e-8)
     W = softmax(weight_logits)
@@ -95,7 +100,7 @@ def compute_target_outcomes(
     # ── Compute ground-truth expectation E[z] ────────────────────────────
     # E[z] = Σ W_s' · (-tanh(z(s'))) over explored children
     E_z = 0.0
-    for i, action in enumerate(explored):
+    for i, action in enumerate(terminal_children):
         E_z += W[i] * (-math.tanh(node.children[action].z))
 
     # ── Invert to logit space ────────────────────────────────────────────
@@ -139,6 +144,16 @@ def self_play_trajectory(
     # ── Play the game ────────────────────────────────────────────────────
     move_count = 0
 
+    execute_simulation_batch(
+                    root=root,
+                    V=1,
+                    model=model,
+                    transposition_table=transposition_table,
+                    tau=config.temperature,
+                    terminal_logit=config.terminal_logit,
+                    device=device,
+                )
+
     while not state.is_terminal():
         # Execute B batches of probabilistic search
         for b in range(config.num_batches):
@@ -155,13 +170,14 @@ def self_play_trajectory(
         # Sample action from the updated search policy
         policy = root.get_search_policy()
         legal = root.legal_actions
+        possible_actions = root.explored_actions
 
         if not legal:
             break  # No legal moves (shouldn't happen in Hex)
 
         # Mask to legal actions and renormalize
         legal_policy = np.zeros_like(policy)
-        for a in legal:
+        for a in possible_actions:
             legal_policy[a] = policy[a]
         total = legal_policy.sum()
         if total > 0:
@@ -183,12 +199,14 @@ def self_play_trajectory(
             root = root.children[action]
         else:
             # Child wasn't expanded — create new root
-            root = SearchNode(state)
-            h = state.hash()
-            if h in transposition_table:
-                root = transposition_table[h]
-            else:
-                transposition_table[h] = root
+            # root = SearchNode(state)
+            # h = state.hash()
+            # if h in transposition_table:
+            #     root = transposition_table[h]
+            # else:
+            #     transposition_table[h] = root
+
+            raise RuntimeError(f"Chosen action {action} not found in root children. ")
 
     # ── Post-game: Compute ground-truth outcomes along terminal paths ────
     compute_target_outcomes(original_root, config.temperature)

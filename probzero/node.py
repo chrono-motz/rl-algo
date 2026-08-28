@@ -82,13 +82,12 @@ class SearchNode:
     @property
     def explored_actions(self) -> List[int]:
         """Actions that have instantiated child nodes."""
-        return list(self.children.keys())
+        return [key for key, child in self.children.items() if child.is_instantiated]
 
     @property
     def unexplored_actions(self) -> List[int]:
         """Legal actions that have NOT been explored yet."""
-        explored = set(self.children.keys())
-        return [a for a in self.legal_actions if a not in explored]
+        return [key for key, child in self.children.items() if not child.is_instantiated]
 
     def get_search_policy(self) -> np.ndarray:
         """
@@ -114,6 +113,6 @@ class SearchNode:
     def __repr__(self) -> str:
         return (
             f"SearchNode(visits={self.visits}, v={self.v:.3f}, z={self.z:.3f}, "
-            f"inst={self.is_instantiated}, children={len(self.children)}, "
+            f"inst={self.is_instantiated}, children={len(self.explored_actions)}, "
             f"terminal={self.is_terminal})"
         )
