@@ -40,6 +40,7 @@ class Config:
     device: str = "auto"         # "auto", "cuda", or "cpu"
     checkpoint_dir: str = "checkpoints"
     log_interval: int = 1        # Print stats every N cycles
+    num_workers: int = 1
 
     @property
     def action_size(self) -> int:

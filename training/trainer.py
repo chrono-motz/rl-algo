@@ -329,7 +329,7 @@ class SynchronousTrainingLoop:
         ctx = mp.get_context("spawn")
 
         num_workers = min(
-            os.cpu_count() or 1,
+            self.config.num_workers,
             self.config.games_per_cycle,
         )
 

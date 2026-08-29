@@ -385,7 +385,7 @@ def cmd_bot_vs_bot(args, print_thinking_fn=None):
     total_games = 2 * num_openings
 
     num_workers = min(
-        os.cpu_count() or 1,
+        args.workers,
         total_games,
     )
 

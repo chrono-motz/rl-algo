@@ -61,6 +61,14 @@ def parse_args():
                               help="Disable replay buffer; train only on each cycle's fresh data")
     train_parser.add_argument("--buffer-size", type=int, default=100_000,
                               help="Replay buffer capacity (default: 100000)")
+    train_parser.add_argument("--workers", type=int, default=1,
+                              help="Number of parallel self-play workers (default: 1)")
+    train_parser.add_argument("--num-channels", type=int, default=64,
+                              help="Number of channels in the network (default: 64)")
+    train_parser.add_argument("--num-res-blocks", type=int, default=4,
+                              help="Number of residual blocks in the network (default: 4)")
+    train_parser.add_argument("--head-channels", type=int, default=32,
+                              help="Number of channels in the policy/value heads (default: 32)")
 
     # ── Play command ─────────────────────────────────────────────────────
     play_parser = subparsers.add_parser("play", help="Play against trained model")
@@ -98,7 +106,8 @@ def parse_args():
                             help="Show board state after each move")
     bvb_parser.add_argument("--show-thinking", "-t", action="store_true", default=False,
                             help="Show detailed analysis for each move (implies --verbose)")
-
+    bvb_parser.add_argument("--workers", type=int, default=1,
+                            help="Number of parallel self-play workers (default: 1)")
     return parser.parse_args()
 
 
@@ -119,6 +128,10 @@ def build_config(args) -> Config:
         config.checkpoint_dir = args.checkpoint_dir
         config.use_replay_buffer = not args.no_buffer
         config.replay_buffer_size = args.buffer_size
+        config.num_workers = args.workers
+        config.head_channels = args.head_channels
+        config.num_channels = args.num_channels
+        config.num_res_blocks = args.num_res_blocks
     elif args.command in ("play", "bot-vs-bot"):
         config.num_particles = args.particles
         config.num_batches = args.batches
