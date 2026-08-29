@@ -284,6 +284,183 @@ def backpropagate_search(
 
 # ── Section S3: Batched Inference Coordinator ────────────────────────────────
 
+def prepare_simulation_batch(
+    root: SearchNode,
+    V: int,
+    transposition_table: Dict[int, SearchNode],
+    tau: float = 1.0,
+    terminal_logit: float = 10.0,
+) -> Tuple[
+    List[SearchNode],
+    List[np.ndarray],
+]:
+    """
+    CPU-side Phase 1 of a simulation batch.
+
+    1. Route particles through the search DAG.
+    2. Handle terminal nodes locally.
+    3. Collect active, uninstantiated nodes requiring NN inference.
+
+    Returns:
+        active_nodes:
+            SearchNode objects that need neural-network evaluation.
+
+        batch_encodings:
+            Encoded states corresponding 1-to-1 with active_nodes.
+
+    Important:
+        active_nodes stay inside the worker/process that owns the DAG.
+        Only batch_encodings need to cross a process boundary later.
+    """
+
+    eval_queue: List[SearchNode] = []
+
+    # 1. Route particles through the DAG.
+    route_particles(
+        root,
+        V,
+        transposition_table,
+        eval_queue,
+        tau,
+    )
+
+    active_nodes: List[SearchNode] = []
+    batch_encodings: List[np.ndarray] = []
+
+    # 2. Handle terminal nodes and collect NN-dependent nodes.
+    for node in eval_queue:
+
+        # Already instantiated somewhere else in this same simulation.
+        if node.is_instantiated:
+            continue
+
+        if node.is_terminal:
+            # Terminal nodes do not need the neural network.
+            outcome = node.terminal_outcome
+            logit = terminal_logit * outcome
+
+            node.v = logit
+            node.z = logit
+            node.v_net = logit
+            node.is_instantiated = True
+            node.on_terminal_path = True
+            node.visits = 1
+
+            _propagate_terminal_flag(node)
+
+        else:
+            # These are the nodes that actually need GPU inference.
+            active_nodes.append(node)
+            batch_encodings.append(node.state.encode())
+
+    return active_nodes, batch_encodings
+
+def apply_simulation_results(
+    root: SearchNode,
+    active_nodes: List[SearchNode],
+    policy_logits: np.ndarray,
+    value_logits: np.ndarray,
+    outcome_logits: np.ndarray,
+    transposition_table: Dict[int, SearchNode],
+    tau: float = 1.0,
+):
+    """
+    CPU-side Phase 2 of a simulation batch.
+
+    Takes neural-network outputs and:
+    1. Scatters them into the corresponding SearchNodes.
+    2. Expands their children / updates the transposition table.
+    3. Backpropagates search values.
+
+    active_nodes[i] corresponds to:
+        policy_logits[i]
+        value_logits[i]
+        outcome_logits[i]
+    """
+
+    # 1. Scatter NN outputs back into the corresponding nodes.
+    for i, node in enumerate(active_nodes):
+
+        node.v = float(value_logits[i])
+        node.z = float(outcome_logits[i])
+        node.v_net = float(value_logits[i])
+
+        # Compute prior over LEGAL actions only.
+        raw_logits = policy_logits[i]
+
+        legal = node.legal_actions
+        action_size = node.state.board_size ** 2
+
+        masked_logits = np.full(
+            action_size,
+            -1e9,
+            dtype=np.float32,
+        )
+
+        for action in legal:
+            masked_logits[action] = raw_logits[action]
+
+        node.prior = softmax(masked_logits)
+
+        node.is_instantiated = True
+        node.visits = 1
+
+        # Expand children and handle transpositions.
+        for action in legal:
+
+            child_state = node.state.apply(action)
+            h = child_state.hash()
+
+            if h in transposition_table:
+
+                child_node = transposition_table[h]
+
+                if node not in child_node.parents:
+                    child_node.parents.append(node)
+
+                node.children[action] = child_node
+
+            else:
+
+                child_node = SearchNode(child_state)
+
+                child_node.parents.append(node)
+
+                transposition_table[h] = child_node
+                node.children[action] = child_node
+
+    # 2. Bottom-up search-value propagation.
+    backpropagate_search(root, tau)
+
+@torch.no_grad()
+def run_inference(
+    model: torch.nn.Module,
+    batch_array: np.ndarray,
+    device: str,
+):
+    """
+    Run neural-network inference on an already-stacked batch.
+
+    batch_array shape:
+        (B, C, N, N)
+    """
+
+    batch_tensor = torch.as_tensor(
+        batch_array,
+        dtype=torch.float32,
+        device=device,
+    )
+
+    model.eval()
+
+    policy_logits, value_logits, outcome_logits = model(batch_tensor)
+
+    return (
+        policy_logits.cpu().numpy(),
+        value_logits.cpu().numpy().squeeze(-1),
+        outcome_logits.cpu().numpy().squeeze(-1),
+    )
+
 @torch.no_grad()
 def execute_simulation_batch(
     root: SearchNode,
@@ -295,111 +472,37 @@ def execute_simulation_batch(
     device: str = "cpu",
 ):
     """
-    Section S3: Execute a single simulation batch.
-
-    1. Route particles top-down (Phase 1)
-    2. Separate terminal from active nodes in the eval queue
-    3. Batch forward pass through the neural network
-    4. Scatter outputs to nodes
-    5. Backpropagate search values bottom-up (Phase 2)
-
-    Args:
-        root: Root search node.
-        V: Number of particles.
-        model: ProbZeroNet in eval mode.
-        transposition_table: Global DAG transposition table.
-        tau: Temperature for backpropagation.
-        terminal_logit: Hardcoded logit magnitude for terminal states.
-        device: Torch device string.
+    Single-process version using the new prepare/inference/apply split.
     """
-    eval_queue: List[SearchNode] = []
 
-    # 1. Top-down routing
-    route_particles(root, V, transposition_table, eval_queue, tau)
+    active_nodes, batch_encodings = prepare_simulation_batch(
+        root=root,
+        V=V,
+        transposition_table=transposition_table,
+        tau=tau,
+        terminal_logit=terminal_logit,
+    )
 
-    if not eval_queue:
-        # All particles went to already-instantiated nodes
-        # Still need to backpropagate
+    if not active_nodes:
+        # Nothing required NN inference.
         backpropagate_search(root, tau)
         return
 
-    # 2. Separate terminal and active nodes
-    active_nodes: List[SearchNode] = []
-    batch_encodings: List[np.ndarray] = []
+    (policy_logits,value_logits,outcome_logits,) = run_inference(
+        model=model,
+        batch_encodings=batch_encodings,
+        device=device,
+    )
 
-    for node in eval_queue:
-        if node.is_instantiated:
-            # Already evaluated (transposition hit) — skip
-            continue
-
-        if node.is_terminal:
-            # Terminal nodes: hardcoded logits, bypass GPU
-            outcome = node.terminal_outcome  # +1 or -1 relative to current player
-            logit = terminal_logit * outcome
-            node.v = logit
-            node.z = logit
-            node.v_net = logit
-            node.is_instantiated = True
-            node.on_terminal_path = True
-            node.visits = 1
-
-            # Mark ancestors as on terminal path
-            _propagate_terminal_flag(node)
-        else:
-            active_nodes.append(node)
-            batch_encodings.append(node.state.encode())
-
-    # 3. Synchronous GPU/CPU forward pass
-    if active_nodes:
-        batch_tensor = torch.tensor(
-            np.stack(batch_encodings), dtype=torch.float32
-        ).to(device)
-
-        model.eval()
-        policy_logits, value_logits, outcome_logits = model(batch_tensor)
-
-        # Move back to CPU
-        policy_logits = policy_logits.cpu().numpy()
-        value_logits = value_logits.cpu().numpy().squeeze(-1)
-        outcome_logits = outcome_logits.cpu().numpy().squeeze(-1)
-
-        # 4. Scatter outputs to nodes
-        for i, node in enumerate(active_nodes):
-            node.v = float(value_logits[i])
-            node.z = float(outcome_logits[i])
-            node.v_net = float(value_logits[i])
-
-            # Compute prior: softmax over LEGAL action logits only
-            raw_logits = policy_logits[i]
-            legal = node.legal_actions
-            action_size = node.state.board_size ** 2
-
-            # Mask illegal actions to -inf
-            masked_logits = np.full(action_size, -1e9, dtype=np.float32)
-            for a in legal:
-                masked_logits[a] = raw_logits[a]
-
-            node.prior = softmax(masked_logits)
-            node.is_instantiated = True
-            node.visits = 1
-            for action in legal:
-                child_state = node.state.apply(action)  # Ensure child states are cached
-                h = child_state.hash()
-                if h in transposition_table:
-                    child_node = transposition_table[h]
-                    if node not in child_node.parents:
-                        child_node.parents.append(node)
-                    node.children[action] = child_node
-                else:
-                    child_node = SearchNode(child_state)
-                    child_node.parents.append(node)
-                    transposition_table[h] = child_node
-                    node.children[action] = child_node
-
-
-    # 5. Bottom-up backpropagation
-    backpropagate_search(root, tau)
-
+    apply_simulation_results(
+        root=root,
+        active_nodes=active_nodes,
+        policy_logits=policy_logits,
+        value_logits=value_logits,
+        outcome_logits=outcome_logits,
+        transposition_table=transposition_table,
+        tau=tau,
+    )
 
 def _propagate_terminal_flag(node: SearchNode):
     """Mark all ancestors of a terminal node as being on a terminal path."""
