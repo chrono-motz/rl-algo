@@ -19,12 +19,7 @@ from collections import deque
 
 from config import Config
 from network.model import ProbZeroNet
-from training.self_play import TrainingSample, self_play_worker
-from probzero.search import run_inference
-
-import multiprocessing as mp
-
-
+from training.self_play import TrainingSample, self_play_trajectory
 
 
 # ── Replay Buffer Dataset ────────────────────────────────────────────────────
@@ -223,13 +218,54 @@ class SynchronousTrainingLoop:
         )
 
         # Replay buffer
-        self.replay_buffer = ReplayBuffer(config.replay_buffer_size)
+        self.replay_buffer = (
+            ReplayBuffer(config.replay_buffer_size)
+            if config.use_replay_buffer else None
+        )
 
         # Checkpoint directory
         os.makedirs(config.checkpoint_dir, exist_ok=True)
 
         # Metrics history
         self.loss_history: List[dict] = []
+        self.checkpoint_every = int(getattr(config, "checkpoint_every", 10))
+        self.resume = bool(getattr(config, "resume", False))
+        self.start_cycle = 1
+
+        if not self.resume:
+            initial_checkpoint = {
+                'cycle': 0,
+                'model_state_dict': self.model.state_dict(),
+                'optimizer_state_dict': self.optimizer.state_dict(),
+                'config': self.config,
+                'loss_history': self.loss_history,
+            }
+            torch.save(
+                initial_checkpoint,
+                os.path.join(self.config.checkpoint_dir, "model_latest.pt"),
+            )
+            torch.save(
+                initial_checkpoint,
+                os.path.join(self.config.checkpoint_dir, "model_cycle_0.pt"),
+            )
+
+        if self.resume:
+            latest_path = os.path.join(
+                self.config.checkpoint_dir, "model_latest.pt"
+            )
+            if not os.path.exists(latest_path):
+                raise FileNotFoundError(
+                    f"--resume requested, but checkpoint does not exist: {latest_path}"
+                )
+            checkpoint = torch.load(
+                latest_path, map_location=self.device, weights_only=False
+            )
+            self.model.load_state_dict(checkpoint["model_state_dict"])
+            if "optimizer_state_dict" in checkpoint:
+                self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            self.loss_history = list(checkpoint.get("loss_history", []))
+            self.start_cycle = int(checkpoint.get("cycle", 0)) + 1
+
 
     def run(self):
         """Execute the full synchronous training loop."""
@@ -251,24 +287,28 @@ class SynchronousTrainingLoop:
         print(f"Model parameters: {param_count:,}")
         print()
 
-        for cycle in range(1, self.config.num_cycles + 1):
+        for cycle in range(self.start_cycle, self.config.num_cycles + 1):
             cycle_start = time.time()
 
             # ── Self-Play Phase ──────────────────────────────────────────
-            print(
-                f"[Cycle {cycle}/{self.config.num_cycles}] "
-                f"Self-play...",
-                end=" ",
-                flush=True,
-            )
+            print(f"[Cycle {cycle}/{self.config.num_cycles}] Self-play...", end=" ", flush=True)
 
-            cycle_samples = self._run_parallel_self_play()
+            cycle_samples: List[TrainingSample] = []
+            game_lengths = []
+
+            for g in range(self.config.games_per_cycle):
+                samples = self_play_trajectory(self.model, self.config)
+                cycle_samples.extend(samples)
+
+                # Track game length from sample count (rough proxy)
+                game_lengths.append(len(samples))
 
             if self.config.use_replay_buffer:
+                assert self.replay_buffer is not None
                 self.replay_buffer.add_samples(cycle_samples)
                 train_data = self.replay_buffer
             else:
-                # No buffer: train only on this cycle's fresh data
+                # No buffer: this dataset exists only for the current cycle.
                 train_data = ReplayBuffer(capacity=len(cycle_samples) + 1)
                 train_data.add_samples(cycle_samples)
 
@@ -293,253 +333,30 @@ class SynchronousTrainingLoop:
                     f"L_val={losses['value_loss']:.4f}  "
                     f"L_out={losses['outcome_loss']:.4f}  "
                     f"L_tot={losses['total_loss']:.4f}  "
-                    f"buf={len(self.replay_buffer)}  "
+                    f"buf={len(self.replay_buffer) if self.replay_buffer is not None else 0}  "
                     f"t={cycle_time:.1f}s"
                 )
 
             # ── Checkpointing ────────────────────────────────────────────
-            if cycle % 10 == 0 or cycle == self.config.num_cycles:
+            checkpoint = {
+                'cycle': cycle,
+                'model_state_dict': self.model.state_dict(),
+                'optimizer_state_dict': self.optimizer.state_dict(),
+                'config': self.config,
+                'loss_history': self.loss_history,
+            }
+
+            latest_path = os.path.join(
+                self.config.checkpoint_dir, "model_latest.pt"
+            )
+            torch.save(checkpoint, latest_path)
+
+            if cycle % self.checkpoint_every == 0 or cycle == self.config.num_cycles:
                 ckpt_path = os.path.join(
                     self.config.checkpoint_dir, f"model_cycle_{cycle}.pt"
                 )
-                torch.save({
-                    'cycle': cycle,
-                    'model_state_dict': self.model.state_dict(),
-                    'optimizer_state_dict': self.optimizer.state_dict(),
-                    'config': self.config,
-                    'loss_history': self.loss_history,
-                }, ckpt_path)
+                torch.save(checkpoint, ckpt_path)
                 print(f"  → Checkpoint saved: {ckpt_path}")
 
         print("\n✓ Training complete!")
         return self.model
-
-    def _run_parallel_self_play(self) -> List[TrainingSample]:
-        """
-        Run self-play games in synchronous waves.
-
-        - At most num_workers games run simultaneously.
-        - A worker owns exactly one game.
-        - When a game finishes, that worker does NOT start another game.
-        - The next wave starts only after every game in the current
-        wave has finished.
-        - Neural-network inference remains in the main process/GPU.
-        """
-
-        ctx = mp.get_context("spawn")
-
-        num_workers = min(
-            self.config.num_workers,
-            self.config.games_per_cycle,
-        )
-
-        print(f"  Using {num_workers} self-play workers")
-
-        all_samples: List[TrainingSample] = []
-        games_completed = 0
-
-        while games_completed < self.config.games_per_cycle:
-
-            # Number of games to run in THIS wave.
-            wave_size = min(
-                num_workers,
-                self.config.games_per_cycle - games_completed,
-            )
-
-            print(
-                f"  Starting wave: {wave_size} games "
-                f"({games_completed + 1}-"
-                f"{games_completed + wave_size})"
-            )
-
-            # ---------------------------------------------------------
-            # One request queue + one result queue per worker.
-            # ---------------------------------------------------------
-
-            request_queues = [
-                ctx.Queue()
-                for _ in range(wave_size)
-            ]
-
-            result_queues = [
-                ctx.Queue()
-                for _ in range(wave_size)
-            ]
-
-            # ---------------------------------------------------------
-            # Start exactly wave_size workers.
-            # ---------------------------------------------------------
-
-            workers = []
-
-            for worker_id in range(wave_size):
-
-                p = ctx.Process(
-                    target=self_play_worker,
-                    args=(
-                        request_queues[worker_id],
-                        result_queues[worker_id],
-                        self.config,
-                    ),
-                )
-
-                p.start()
-                workers.append(p)
-
-            # Every worker in this wave is initially active.
-            active_workers = set(range(wave_size))
-
-            try:
-
-                # =====================================================
-                # Run this wave until EVERY game is finished.
-                # =====================================================
-
-                while active_workers:
-
-                    # -------------------------------------------------
-                    # Collect exactly one message from every ACTIVE
-                    # worker.
-                    #
-                    # This is the synchronization barrier.
-                    # -------------------------------------------------
-
-                    messages = {}
-
-                    for worker_id in list(active_workers):
-                        messages[worker_id] = request_queues[worker_id].get()
-
-                    # -------------------------------------------------
-                    # Process the messages.
-                    # -------------------------------------------------
-
-                    inference_requests = []
-                    next_active_workers = set(active_workers)
-
-                    for worker_id, message in messages.items():
-
-                        message_type, payload = message
-
-                        if message_type == "INFER":
-
-                            inference_requests.append(
-                                (worker_id, payload)
-                            )
-
-                        elif message_type == "DONE":
-
-                            # This game is permanently finished.
-                            all_samples.extend(payload)
-
-                            next_active_workers.remove(worker_id)
-
-                        elif message_type == "ERROR":
-                            raise RuntimeError(
-                                f"Self-play worker {worker_id} failed:\n{payload}"
-                            )   
-
-                    # -------------------------------------------------
-                    # Combine all inference requests from this round.
-                    # -------------------------------------------------
-
-                    worker_batches = []
-
-                    slices = {}
-                    cursor = 0
-
-                    for worker_id, batch_array in inference_requests:
-
-                        if batch_array is None:
-                            slices[worker_id] = (cursor, cursor)
-                            continue
-
-                        start = cursor
-
-                        worker_batches.append(batch_array)
-
-                        cursor += batch_array.shape[0]
-
-                        end = cursor
-
-                        slices[worker_id] = (start, end)
-
-                    if worker_batches:
-                        combined_batch = np.concatenate(
-                            worker_batches,
-                            axis=0,
-                        )
-                    else:
-                        combined_batch = None
-
-                    # -------------------------------------------------
-                    # ONE GPU forward pass for the whole wave/round.
-                    # -------------------------------------------------
-
-                    if combined_batch is not None:
-
-                        (
-                            policy_logits,
-                            value_logits,
-                            outcome_logits,
-                        ) = run_inference(
-                            model=self.model,
-                            batch_array=combined_batch,
-                            device=self.device,
-                        )
-
-                    # -------------------------------------------------
-                    # Scatter predictions back to each worker.
-                    # -------------------------------------------------
-
-                    for worker_id, batch_array in inference_requests:
-
-                        start, end = slices[worker_id]
-
-                        if start == end:
-                            result_queues[worker_id].put(None)
-                            continue
-
-                        worker_predictions = (
-                            policy_logits[start:end],
-                            value_logits[start:end],
-                            outcome_logits[start:end],
-                        )
-
-                        result_queues[worker_id].put(
-                            worker_predictions
-                        )
-
-                    # -------------------------------------------------
-                    # Only workers whose games are still alive
-                    # participate in the next simulation round.
-                    # -------------------------------------------------
-
-                    active_workers = next_active_workers
-
-                # At this point EVERY game in this wave is DONE.
-
-            finally:
-                for p in workers:
-                    if p.is_alive():
-                        p.terminate()
-
-                # Wait for all workers in this wave to terminate.
-                for p in workers:
-                    p.join()
-
-                # Clean up queues.
-                for q in request_queues:
-                    q.close()
-
-                for q in result_queues:
-                    q.close()
-
-            # This entire wave is now complete.
-            games_completed += wave_size
-
-            print(
-                f"  Wave complete: "
-                f"{games_completed}/{self.config.games_per_cycle} games"
-            )
-
-        return all_samples

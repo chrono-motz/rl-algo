@@ -14,16 +14,10 @@ from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 from hex.game import HexState, HexGame
 from probzero.node import SearchNode
 from probzero.search import (
-    prepare_simulation_batch,
-    apply_simulation_results,
-    backpropagate_search,
-    softmax,
-    safe_arctanh,
+    execute_simulation_batch, softmax, safe_arctanh
 )
 from config import Config
 
-from multiprocessing import Queue
-import traceback
 
 # ── Training Sample ──────────────────────────────────────────────────────────
 
@@ -115,237 +109,118 @@ def compute_target_outcomes(
 
 # ── Phase 4: Self-Play Trajectory ────────────────────────────────────────────
 
-def request_inference(
-    request_queue: Queue,
-    result_queue: Queue,
-    batch_encodings: List[np.ndarray],
-):
-    """
-    Stack this game's states into one contiguous batch before
-    sending them through the multiprocessing queue.
-    """
-
-    if batch_encodings:
-        batch_array = np.stack(
-            batch_encodings,
-            axis=0,
-        )
-    else:
-        batch_array = None
-
-    request_queue.put(
-        ("INFER", batch_array)
-    )
-
-    return result_queue.get()
-
-def _self_play_worker_impl(
-    request_queue: Queue,
-    result_queue: Queue,
+def self_play_trajectory(
+    model: torch.nn.Module,
     config: Config,
-) -> None:
+) -> List[TrainingSample]:
     """
-    Execute one complete self-play game inside a worker process.
+    Phase 4: Execute a complete self-play game and extract the full-tree dataset.
 
-    The worker owns:
-        - game state
-        - root SearchNode
-        - complete search DAG
-        - transposition table
-        - MCTS routing / backpropagation
+    1. Play the game to completion using ProbZero search.
+    2. Post-game: compute ground-truth outcome targets from terminal paths.
+    3. Extract training samples from ALL sufficiently-explored nodes.
 
-    The worker does NOT own the neural-network model.
+    Args:
+        model: ProbZeroNet for inference.
+        config: Hyperparameters.
 
-    Whenever neural-network inference is required, encoded states
-    are sent to the main process through request_queue. The worker
-    waits for predictions on result_queue.
-
-    When the game finishes, the worker sends the final dataset to
-    the main process using the ("DONE", dataset) message.
+    Returns:
+        List of TrainingSample from the entire search graph.
     """
-
+    device = config.resolve_device()
     game = HexGame(config.board_size)
     state = game.initial_state()
 
-    # Global transposition table persists across the entire game.
+    # Global transposition table persists across the entire game
     transposition_table: Dict[int, SearchNode] = {}
 
-    # Create root node.
+    # Create root node
     root = SearchNode(state)
     transposition_table[state.hash()] = root
 
-    # Keep the original root for post-game processing.
+    # Keep track of the original game root for post-game processing
     original_root = root
 
-    # ──────────────────────────────────────────────────────────────
-    # Local helper: perform ONE simulation batch.
-    # ──────────────────────────────────────────────────────────────
+    # ── Play the game ────────────────────────────────────────────────────
+    move_count = 0
 
-    def simulation_batch(
-        root: SearchNode,
-        V: int,
-    ):
-        """
-        Prepare a simulation batch locally, request NN inference
-        from the main process, then apply the returned predictions
-        locally.
-        """
-
-        active_nodes, batch_encodings = prepare_simulation_batch(
-            root=root,
-            V=V,
-            transposition_table=transposition_table,
-            tau=config.temperature,
-            terminal_logit=config.terminal_logit,
-        )
-
-        # Every worker sends exactly one message per simulation
-        # round, even if it has no NN work. This is important later
-        # because the main process will use these messages as a
-        # synchronization barrier.
-        predictions = request_inference(
-            request_queue=request_queue,
-            result_queue=result_queue,
-            batch_encodings=batch_encodings,
-        )
-
-        if not active_nodes:
-            # Terminal nodes / already-instantiated nodes were enough.
-            backpropagate_search(root, config.temperature)
-            return
-
-        (
-            policy_logits,
-            value_logits,
-            outcome_logits,
-        ) = predictions
-
-        apply_simulation_results(
-            root=root,
-            active_nodes=active_nodes,
-            policy_logits=policy_logits,
-            value_logits=value_logits,
-            outcome_logits=outcome_logits,
-            transposition_table=transposition_table,
-            tau=config.temperature,
-        )
-
-    # ──────────────────────────────────────────────────────────────
-    # Initial root evaluation
-    # ──────────────────────────────────────────────────────────────
-
-    simulation_batch(
-        root=root,
-        V=1,
-    )
-
-    # ──────────────────────────────────────────────────────────────
-    # Play the game
-    # ──────────────────────────────────────────────────────────────
+    execute_simulation_batch(
+                    root=root,
+                    V=1,
+                    model=model,
+                    transposition_table=transposition_table,
+                    tau=config.temperature,
+                    terminal_logit=config.terminal_logit,
+                    device=device,
+                )
 
     while not state.is_terminal():
-
-        # Execute B batches of probabilistic search.
-        for _ in range(config.num_batches):
-            simulation_batch(
+        # Execute B batches of probabilistic search
+        for b in range(config.num_batches):
+            execute_simulation_batch(
                 root=root,
                 V=config.num_particles,
+                model=model,
+                transposition_table=transposition_table,
+                tau=config.temperature,
+                terminal_logit=config.terminal_logit,
+                device=device,
             )
 
-        # ── Sample action from updated search policy ──────────────
-
+        # Sample action from the updated search policy
         policy = root.get_search_policy()
         legal = root.legal_actions
         possible_actions = root.explored_actions
 
         if not legal:
-            break
+            break  # No legal moves (shouldn't happen in Hex)
 
-        # Mask to legal actions and renormalize.
+        # Mask to legal actions and renormalize
         legal_policy = np.zeros_like(policy)
-
-        for action in possible_actions:
-            legal_policy[action] = policy[action]
-
+        for a in possible_actions:
+            legal_policy[a] = policy[a]
         total = legal_policy.sum()
-
         if total > 0:
             legal_policy /= total
         else:
-            for action in legal:
-                legal_policy[action] = 1.0 / len(legal)
+            # Uniform fallback
+            for a in legal:
+                legal_policy[a] = 1.0 / len(legal)
 
-        # Sample action.
-        action = np.random.choice(
-            len(legal_policy),
-            p=legal_policy,
-        )
+        # Sample action
+        action = np.random.choice(len(legal_policy), p=legal_policy)
 
-        # Advance game.
+        # Advance game
         state = state.apply(action)
+        move_count += 1
 
-        # Reuse subtree.
+        # Reuse subtree: advance root to the chosen child
         if action in root.children:
             root = root.children[action]
         else:
-            raise RuntimeError(
-                f"Chosen action {action} not found in root children."
-            )
+            # Child wasn't expanded — create new root
+            # root = SearchNode(state)
+            # h = state.hash()
+            # if h in transposition_table:
+            #     root = transposition_table[h]
+            # else:
+            #     transposition_table[h] = root
 
-    # ──────────────────────────────────────────────────────────────
-    # Post-game target computation
-    # ──────────────────────────────────────────────────────────────
+            raise RuntimeError(f"Chosen action {action} not found in root children. ")
 
-    compute_target_outcomes(
-        original_root,
-        config.temperature,
-    )
+    # ── Post-game: Compute ground-truth outcomes along terminal paths ────
+    compute_target_outcomes(original_root, config.temperature)
 
-    # ──────────────────────────────────────────────────────────────
-    # Extract training data
-    # ──────────────────────────────────────────────────────────────
-
+    # ── Extract full-tree dataset ────────────────────────────────────────
     dataset: List[TrainingSample] = []
     visited_extraction: Set[int] = set()
 
     _extract_samples(
-        original_root,
-        config,
-        dataset,
-        visited_extraction,
+        original_root, config, dataset, visited_extraction
     )
 
-    # Tell the coordinator that this worker has permanently finished.
-    request_queue.put(("DONE", dataset))
+    return dataset
 
-def self_play_worker(
-    request_queue: Queue,
-    result_queue: Queue,
-    config: Config,
-) -> None:
-    """
-    Safe process entry point.
-
-    Converts an unexpected worker exception into an ERROR message
-    so the coordinator does not wait forever for a response.
-    """
-    try:
-        _self_play_worker_impl(
-            request_queue,
-            result_queue,
-            config,
-        )
-
-    except Exception:
-        request_queue.put(
-            (
-                "ERROR",
-                traceback.format_exc(),
-            )
-        )
-
-        # Re-raise so the process also has a non-zero exit code.
-        raise
 
 def _extract_samples(
     node: SearchNode,
