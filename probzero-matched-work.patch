@@ -1,0 +1,401 @@
+--- a/training/self_play.py
++++ b/training/self_play.py
+@@ -127,6 +127,7 @@
+     *,
+     inference_batch_size: Optional[int] = None,
+     stats: Optional[SelfPlayStats] = None,
++    played_only: bool = False,
+ ) -> List[TrainingSample]:
+     """
+     Phase 4: Execute a complete self-play game and extract the full-tree dataset.
+@@ -155,6 +156,7 @@
+ 
+     # Keep track of the original game root for post-game processing
+     original_root = root
++    played_roots: List[SearchNode] = []
+ 
+     # ── Play the game ────────────────────────────────────────────────────
+     move_count = 0
+@@ -173,6 +175,8 @@
+                 )
+ 
+     while not state.is_terminal():
++        if played_only:
++            played_roots.append(root)
+         # Execute B batches of probabilistic search
+         for b in range(config.num_batches):
+             execute_simulation_batch(
+@@ -235,9 +239,11 @@
+     dataset: List[TrainingSample] = []
+     visited_extraction: Set[int] = set()
+ 
+-    _extract_samples(
+-        original_root, config, dataset, visited_extraction
+-    )
++    if played_only:
++        for played_root in played_roots:
++            _append_sample(played_root, config, dataset)
++    else:
++        _extract_samples(original_root, config, dataset, visited_extraction)
+ 
+     if stats is not None:
+         stats.moves = move_count
+@@ -275,6 +281,11 @@
+     for action, child in node.children.items():
+         _extract_samples(child, config, dataset, visited)
+ 
++    _append_sample(node, config, dataset)
++
++
++def _append_sample(node: SearchNode, config: Config, dataset: List[TrainingSample]):
++
+     # Only extract from instantiated, non-terminal, sufficiently-explored nodes
+     if (node.is_instantiated
+             and not node.is_terminal
+--- a/training/trainer.py
++++ b/training/trainer.py
+@@ -13,7 +13,7 @@
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+-from torch.utils.data import Dataset, DataLoader
++from torch.utils.data import Dataset, DataLoader, RandomSampler
+ from typing import List, Optional, Tuple
+ from collections import deque
+ 
+@@ -64,6 +64,7 @@
+     *,
+     sample_weight_mean: Optional[float] = None,
+     outcome_loss_weight: float = 1.0,
++    updates_per_epoch: Optional[int] = None,
+ ) -> dict:
+     """
+     Phase 5: Train the neural network on the replay buffer.
+@@ -89,10 +90,16 @@
+     if len(replay_buffer) == 0:
+         return {"policy_loss": 0, "value_loss": 0, "outcome_loss": 0, "total_loss": 0}
+ 
++    sampler = None
++    if updates_per_epoch is not None:
++        sampler = RandomSampler(
++            replay_buffer, replacement=True, num_samples=updates_per_epoch * config.batch_size,
++        )
+     dataloader = DataLoader(
+         replay_buffer,
+         batch_size=config.batch_size,
+-        shuffle=True,
++        shuffle=sampler is None,
++        sampler=sampler,
+         drop_last=False,
+         num_workers=0,
+     )
+--- a/benchmark_az_model.py
++++ b/benchmark_az_model.py
+@@ -61,14 +61,24 @@
+         return value.numpy(), logits.masked_fill(~mask, -torch.inf).softmax(0).numpy()
+ 
+     def update(self, sample):
++        return self.update_batch([sample])
++
++    def update_batch(self, samples):
+         self.model.train()
+-        logits, value = self.predict(sample.observation)
+-        mask = torch.tensor(np.asarray(sample.legals_mask), dtype=torch.bool).reshape_as(logits)
+-        target_policy = torch.tensor(np.asarray(sample.policy), dtype=torch.float32).reshape_as(logits)
+-        target_value = torch.tensor(np.asarray(sample.value), dtype=torch.float32).reshape(())
+-        # Selecting legal actions avoids multiplying 0 by -inf.
+-        policy_loss = -(target_policy[mask] * F.log_softmax(logits[mask], dim=0)).sum()
+-        value_loss = 0.5 * (value - target_value).square()
++        size = self.model.board_size
++        encodings = np.stack([
++            encode_open_spiel_hex(sample.observation, size, transpose=self.transpose)
++            for sample in samples
++        ])
++        logits, value, _ = self.model(torch.from_numpy(encodings))
++        if self.transpose:
++            logits = logits.reshape(-1, size, size).transpose(1, 2).flatten(1)
++        mask = torch.tensor(np.asarray([sample.legals_mask for sample in samples]), dtype=torch.bool)
++        target_policy = torch.tensor(np.asarray([sample.policy for sample in samples]), dtype=torch.float32)
++        target_value = torch.tensor(np.asarray([sample.value for sample in samples]), dtype=torch.float32)
++        log_policy = F.log_softmax(logits.masked_fill(~mask, -torch.inf), dim=-1)
++        policy_loss = -(target_policy * log_policy.masked_fill(~mask, 0)).sum(dim=1).mean()
++        value_loss = 0.5 * (value.tanh().flatten() - target_value.flatten()).square().mean()
+         l2_loss = self.weight_decay * sum(p.square().sum() for p in self.regularized)
+         self.optimizer.zero_grad(set_to_none=True)
+         (policy_loss + value_loss + l2_loss).backward()
+--- /dev/null
++++ b/benchmark_matched_work.py
+@@ -0,0 +1,273 @@
++"""Compare three Hex training arms at matched network and optimizer work."""
++
++import argparse
++from collections import deque
++from dataclasses import asdict, dataclass
++import json
++from pathlib import Path
++from time import process_time
++from types import SimpleNamespace
++
++from benchmark_open_spiel import configure_cpu
++
++
++@dataclass
++class TrainingWork:
++    network_positions: int = 0
++    games: int = 0
++    examples: int = 0
++    outcome_examples: int = 0
++    single_visit_examples: int = 0
++    updates: int = 0
++    processed_examples: int = 0
++    search_cpu_seconds: float = 0.
++    train_cpu_seconds: float = 0.
++
++
++def run(args, emit):
++    configure_cpu()
++
++    import numpy as np
++    import pyspiel
++    import torch
++    from open_spiel.python.algorithms import mcts
++    from open_spiel.python.algorithms.alpha_zero import alpha_zero
++    from open_spiel.python.algorithms.alpha_zero.evaluator import AlphaZeroEvaluator
++    from open_spiel.python.utils import file_logger
++
++    from benchmark_az_model import SharedAlphaZeroModel, encode_open_spiel_hex
++    from config import Config
++    from hex.game import HexGame
++    from network.model import ProbZeroNet
++    from training.self_play import SelfPlayStats, self_play_trajectory
++    from training.trainer import ReplayBuffer, train_network
++
++    torch.set_num_threads(1)
++    torch.set_num_interop_threads(1)
++    torch.manual_seed(args.seed)
++    game_options = {"board_size": 4, "swap": False, "plain_obs_tensor": True}
++    game = pyspiel.load_game("hex", game_options)
++    hex_game = HexGame(4)
++    verify_rng = np.random.default_rng(0)
++    for _ in range(128):
++        state = game.new_initial_state()
++        custom = hex_game.initial_state()
++        while not state.is_terminal():
++            if sorted(state.legal_actions()) != custom.get_legal_actions() or not np.array_equal(
++                encode_open_spiel_hex(state.observation_tensor(), 4), custom.encode(),
++            ):
++                raise RuntimeError("OpenSpiel and ProbZero disagree on Hex encoding or actions")
++            action = int(verify_rng.choice(state.legal_actions()))
++            state.apply_action(action)
++            custom = custom.apply(action)
++            if state.is_terminal() != custom.is_terminal():
++                raise RuntimeError("OpenSpiel and ProbZero disagree on Hex termination")
++        if state.returns()[custom.current_player] != custom.get_outcome():
++            raise RuntimeError("OpenSpiel and ProbZero disagree on the Hex winner")
++
++    config = Config(
++        board_size=4, device="cpu", num_channels=64, num_res_blocks=4, head_channels=16,
++        num_particles=16, num_batches=10, batch_size=args.batch_size, epochs_per_cycle=1,
++        replay_buffer_size=100_000, seed=args.seed,
++    )
++    initial = ProbZeroNet(4, 64, 4, 16).state_dict()
++
++    def make_model(state_dict):
++        network = ProbZeroNet(4, 64, 4, 16)
++        network.load_state_dict(state_dict)
++        return network
++
++    class ProbPredictor(SharedAlphaZeroModel):
++        def inference(self, observation, legals_mask):
++            value, prior = super().inference(observation, legals_mask)
++            stone_count = int(np.asarray(observation).reshape(3, 4, 4)[:2].sum())
++            return (-value if stone_count % 2 else value), prior
++
++    def make_predictor(network, predictor_cls=SharedAlphaZeroModel):
++        return predictor_cls(network, config.learning_rate, config.weight_decay)
++
++    def make_bot(evaluator, simulations, seed, noise=None):
++        return mcts.MCTSBot(
++            game, 1.41, simulations, evaluator, solve=False,
++            random_state=np.random.RandomState(seed), child_selection_fn=mcts.SearchNode.puct_value,
++            dirichlet_noise=noise, dont_return_chance_node=True,
++        )
++
++    class ProbTraining:
++        def __init__(self, played_only):
++            self.played_only = played_only
++            self.network = make_model(initial)
++            self.predictor = make_predictor(self.network, ProbPredictor)
++            self.optimizer = self.predictor.optimizer
++            self.optimizer.param_groups[0]["weight_decay"] = config.weight_decay
++            self.replay = ReplayBuffer(config.replay_buffer_size)
++            self.rng = np.random.RandomState(args.seed).get_state()
++            self.work = TrainingWork()
++
++        def collect(self, target):
++            np.random.set_state(self.rng)
++            while self.work.network_positions < target:
++                stats = SelfPlayStats()
++                samples = self_play_trajectory(
++                    self.network, config, inference_batch_size=1, stats=stats,
++                    played_only=self.played_only,
++                )
++                if stats.network_positions == 0 or not samples:
++                    raise RuntimeError("Empty ProbZero game")
++                if self.played_only and len(samples) != stats.moves:
++                    raise RuntimeError("Replay must contain exactly one sample per played move")
++                self.replay.add_samples(samples)
++                self.work.network_positions += stats.network_positions
++                self.work.games += 1
++                self.work.examples += len(samples)
++                self.work.outcome_examples += sum(sample.on_terminal_path for sample in samples)
++                self.work.single_visit_examples += sum(sample.weight == 1 for sample in samples)
++            self.rng = np.random.get_state()
++
++        def update(self, steps):
++            mean_weight = sum(sample.weight for sample in self.replay.buffer) / len(self.replay)
++            return train_network(
++                self.network, self.replay, config, self.optimizer,
++                sample_weight_mean=mean_weight, updates_per_epoch=steps,
++            )
++
++    class AlphaTraining:
++        def __init__(self, logger):
++            self.predictor = make_predictor(make_model(initial))
++            self.evaluator = AlphaZeroEvaluator(game, self.predictor)
++            self.bots = [make_bot(self.evaluator, 40, args.seed + i, (0.25, 1.0)) for i in range(2)]
++            self.replay = deque(maxlen=config.replay_buffer_size)
++            self.rng = np.random.default_rng(args.seed)
++            self.self_play_rng = np.random.RandomState(args.seed).get_state()
++            self.logger = logger
++            self.work = TrainingWork()
++
++        def collect(self, target):
++            np.random.set_state(self.self_play_rng)
++            while self.work.network_positions < target:
++                before = self.predictor.positions
++                trajectory = alpha_zero._play_game(
++                    self.logger, self.work.games + 1, game, self.bots, 1.0, 2,
++                )
++                evaluated = self.predictor.positions - before
++                if not trajectory.states or evaluated == 0:
++                    raise RuntimeError("Empty AlphaZero game")
++                for state in trajectory.states:
++                    self.replay.append(SimpleNamespace(
++                        observation=state.observation, legals_mask=state.legals_mask,
++                        policy=state.policy, value=trajectory.returns[0],
++                    ))
++                self.work.games += 1
++                self.work.examples += len(trajectory.states)
++                self.work.network_positions += evaluated
++            self.self_play_rng = np.random.get_state()
++
++        def update(self, steps):
++            replay = list(self.replay)
++            for _ in range(steps):
++                batch = [replay[i] for i in self.rng.integers(len(replay), size=args.batch_size)]
++                losses = asdict(self.predictor.update_batch(batch))
++                if not all(np.isfinite(value) for value in losses.values()):
++                    raise RuntimeError("Non-finite AlphaZero loss")
++            self.evaluator.clear_cache()
++            return losses
++
++    def arena(first, second, target, names):
++        wins = 0
++        for opening in range(16):
++            for first_player in range(2):
++                seed = 12746 + opening
++                bots = [
++                    make_bot(AlphaZeroEvaluator(game, predictor), args.arena_simulations, seed)
++                    for predictor in (first, second)
++                ]
++                state = game.new_initial_state()
++                state.apply_action(opening)
++                while not state.is_terminal():
++                    bot = bots[int(state.current_player() != first_player)]
++                    state.apply_action(bot.mcts_search(state).best_child().action)
++                first_win = state.returns()[first_player] > 0
++                wins += first_win
++                emit({
++                    "event": "game", "target": target, "first": names[0], "second": names[1],
++                    "opening": opening, "first_player": first_player, "first_win": first_win,
++                })
++        emit({
++            "event": "arena", "target": target, "first": names[0], "second": names[1],
++            "first_wins": wins, "games": 32,
++        })
++
++    anchor = make_predictor(make_model(torch.load(args.anchor, map_location="cpu", weights_only=True)))
++    emit({
++        "event": "configuration", "seed": args.seed, "options": vars(args), "hex": game_options,
++        "architecture": [64, 4, 16], "probzero_particles": 16, "probzero_rounds": 10,
++        "alphazero_training_simulations": 40, "cpu_threads": 1, "inference_batch_size": 1,
++        "anchor": "AlphaZero 100k, run 48284975650",
++    })
++    with file_logger.FileLogger(str(args.output), "alpha_zero", True) as logger:
++        arms = {
++            "full_tree": ProbTraining(played_only=False),
++            "played_only": ProbTraining(played_only=True),
++            "alphazero": AlphaTraining(logger),
++        }
++        for target, steps in zip(args.budgets, args.steps):
++            for name, arm in arms.items():
++                start = process_time()
++                arm.collect(target)
++                arm.work.search_cpu_seconds += process_time() - start
++                torch.manual_seed(args.seed + target)
++                start = process_time()
++                losses = arm.update(steps)
++                arm.work.train_cpu_seconds += process_time() - start
++                if not all(np.isfinite(value) for value in losses.values()):
++                    raise RuntimeError(f"Non-finite {name} loss")
++                arm.work.updates += steps
++                arm.work.processed_examples += steps * args.batch_size
++                parameter = next(arm.predictor.model.parameters())
++                actual_updates = int(arm.predictor.optimizer.state[parameter]["step"].item())
++                if actual_updates != arm.work.updates:
++                    raise RuntimeError(f"{name} performed {actual_updates} optimizer steps")
++                torch.save(arm.predictor.model.state_dict(), args.output / f"{name}_{target}.pt")
++                emit({
++                    "event": "training", "target": target, "arm": name,
++                    **asdict(arm.work), "replay_size": len(arm.replay),
++                })
++            counts = [arm.work.network_positions for arm in arms.values()]
++            emit({
++                "event": "budget_match", "target": target,
++                "relative_gap": (max(counts) - min(counts)) / target,
++            })
++            for name, arm in arms.items():
++                arena(arm.predictor, anchor, target, (name, "fixed_alphazero"))
++            for other in ("played_only", "alphazero"):
++                arena(arms["full_tree"].predictor, arms[other].predictor, target, ("full_tree", other))
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--output", required=True, type=Path)
++    parser.add_argument("--anchor", required=True, type=Path)
++    parser.add_argument("--seed", type=int, required=True)
++    parser.add_argument("--budgets", nargs="+", type=int, default=[25000, 50000, 100000])
++    parser.add_argument("--steps", nargs="+", type=int, default=[250, 250, 500])
++    parser.add_argument("--batch-size", type=int, default=16)
++    parser.add_argument("--arena-simulations", type=int, default=80)
++    args = parser.parse_args()
++    if (
++        args.budgets != sorted(set(args.budgets)) or len(args.budgets) != len(args.steps)
++        or min(*args.budgets, *args.steps, args.batch_size) < 1 or args.arena_simulations < 2
++    ):
++        parser.error("Use increasing positive budgets, positive steps, and at least two simulations")
++    args.output.mkdir(parents=True, exist_ok=False)
++    with (args.output / "matched_work.jsonl").open("x", encoding="utf-8", buffering=1) as log:
++        def emit(record):
++            line = json.dumps(record, default=str, allow_nan=False)
++            log.write(line + "\n")
++            if record["event"] != "game":
++                print(line, flush=True)
++
++        run(args, emit)
++
++
++if __name__ == "__main__":
++    main()
