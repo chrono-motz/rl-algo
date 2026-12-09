@@ -1,9 +1,89 @@
 --- /dev/null
++++ b/benchmark_az_model.py
+@@ -0,0 +1,76 @@
++"""Shared-network adapter for OpenSpiel's AlphaZero evaluator and learner."""
++
++from dataclasses import dataclass
++
++import numpy as np
++import torch
++from torch.nn import functional as F
++
++
++def encode_open_spiel_hex(observation, board_size, *, transpose=False):
++    """Convert one no-swap OpenSpiel Hex position to ProbZero's two planes."""
++    planes = np.asarray(observation, dtype=np.float32).reshape(3, board_size, board_size)
++    stones = planes[1:]
++    # Plain OpenSpiel observations use empty, black, white. Black starts.
++    if int(stones.sum()) % 2:
++        stones = stones[::-1]
++    if transpose:
++        stones = stones.transpose(0, 2, 1)
++    return stones.copy(order="C")
++
++
++@dataclass(frozen=True)
++class AlphaZeroLosses:
++    policy: float
++    value: float
++    l2: float
++
++
++class SharedAlphaZeroModel:
++    """Use the same PyTorch predictor while retaining AlphaZero targets and loss."""
++
++    def __init__(self, model, learning_rate, weight_decay, *, transpose=False):
++        self.model = model
++        self.weight_decay = weight_decay
++        self.transpose = transpose
++        self.positions = 0
++        self.optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
++        # OpenSpiel NNX applies coupled L2 to kernels. Its AlphaZero
++        # objective has no outcome term, so that head gets no L2 either.
++        self.regularized = [
++            parameter for name, parameter in model.named_parameters()
++            if not name.startswith("outcome_") and parameter.ndim > 1
++        ]
++
++    def predict(self, observation):
++        encoding = encode_open_spiel_hex(
++            observation, self.model.board_size, transpose=self.transpose,
++        )
++        logits, value, _ = self.model(torch.from_numpy(encoding).unsqueeze(0))
++        if self.transpose:
++            size = self.model.board_size
++            logits = logits.reshape(1, size, size).transpose(1, 2).flatten(1)
++        return logits.squeeze(0), value.tanh().reshape(())
++
++    @torch.no_grad()
++    def inference(self, observation, legals_mask):
++        self.model.eval()
++        logits, value = self.predict(observation)
++        mask = torch.tensor(np.asarray(legals_mask), dtype=torch.bool).reshape_as(logits)
++        self.positions += 1
++        return value.numpy(), logits.masked_fill(~mask, -torch.inf).softmax(0).numpy()
++
++    def update(self, sample):
++        self.model.train()
++        logits, value = self.predict(sample.observation)
++        mask = torch.tensor(np.asarray(sample.legals_mask), dtype=torch.bool).reshape_as(logits)
++        target_policy = torch.tensor(np.asarray(sample.policy), dtype=torch.float32).reshape_as(logits)
++        target_value = torch.tensor(np.asarray(sample.value), dtype=torch.float32).reshape(())
++        # Selecting legal actions avoids multiplying 0 by -inf.
++        policy_loss = -(target_policy[mask] * F.log_softmax(logits[mask], dim=0)).sum()
++        value_loss = 0.5 * (value - target_value).square()
++        l2_loss = self.weight_decay * sum(p.square().sum() for p in self.regularized)
++        self.optimizer.zero_grad(set_to_none=True)
++        (policy_loss + value_loss + l2_loss).backward()
++        self.optimizer.step()
++        return AlphaZeroLosses(policy_loss.item(), value_loss.item(), l2_loss.item())
+--- /dev/null
 +++ b/benchmark_open_spiel.py
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,478 @@
 +"""Sequential, CPU-only training comparison with OpenSpiel's AlphaZero."""
 +
 +import argparse
++import copy
 +import json
 +import os
 +from dataclasses import asdict, dataclass
@@ -68,11 +148,12 @@
 +    from open_spiel.python.algorithms.alpha_zero import utils
 +    from open_spiel.python.utils import file_logger
 +
++    from benchmark_az_model import SharedAlphaZeroModel, encode_open_spiel_hex
 +    from config import Config
 +    from hex.game import HexGame
 +    from network.model import ProbZeroNet
 +    from probzero.node import SearchNode
-+    from probzero.search import execute_simulation_batch
++    from probzero.search import SearchWork, execute_simulation_batch
 +    from training.self_play import SelfPlayStats, self_play_trajectory
 +    from training.trainer import ReplayBuffer, train_network
 +
@@ -105,6 +186,11 @@
 +                raise ValueError("Hex implementations disagreed on legal moves")
 +            if prob_state.current_player != spiel_state.current_player():
 +                raise ValueError("Hex implementations disagreed on the player to move")
++            encoding = encode_open_spiel_hex(
++                spiel_state.observation_tensor(), args.board_size, transpose=transpose,
++            )
++            if not np.array_equal(encoding, prob_state.encode()):
++                raise ValueError("The two networks received different Hex board encodings")
 +
 +    def check_rules(transpose):
 +        rng = np.random.default_rng(0)
@@ -133,19 +219,30 @@
 +        "hex_options": game_options, "transpose": transpose,
 +        "cpu_affinity": sorted(os.sched_getaffinity(0)),
 +    })
-+    emit({"event": "rules_verified", "random_games": 128})
++    emit({"event": "rules_verified", "random_games": 128, "shared_encoding_verified": True})
 +    if args.rules_only:
 +        return
 +
 +    prob_config = Config(
 +        board_size=args.board_size, device="cpu", num_channels=args.width,
-+        num_res_blocks=args.depth, num_particles=args.particles,
++        num_res_blocks=args.depth, head_channels=args.head_channels, num_particles=args.particles,
 +        num_batches=args.rounds, batch_size=1, replay_buffer_size=args.replay_size,
 +        seed=args.seed,
 +    )
 +    prob_model = ProbZeroNet(
 +        args.board_size, args.width, args.depth, prob_config.head_channels
 +    )
++    az_network = copy.deepcopy(prob_model)
++    emit({
++        "event": "shared_network",
++        "trainable_parameters_per_model": sum(p.numel() for p in prob_model.parameters()),
++        "same_initial_weights": all(
++            torch.equal(a, b) for a, b in zip(prob_model.parameters(), az_network.parameters())
++        ),
++        "head_channels": args.head_channels,
++        "probzero_outcome_loss_weight": args.outcome_loss_weight,
++        "alphazero_outcome_loss_weight": 0,
++    })
 +    prob_optimizer = torch.optim.Adam(
 +        prob_model.parameters(), lr=prob_config.learning_rate,
 +        weight_decay=prob_config.weight_decay,
@@ -165,29 +262,14 @@
 +        observation_shape=tuple(spiel_game.observation_tensor_shape()),
 +        output_size=spiel_game.num_distinct_actions(), verbose=False, quiet=True,
 +    )
-+    az_model = utils.api_selector(az_config.nn_api_version).Model.build_model(
-+        az_config.nn_model, az_config.observation_shape, az_config.output_size,
-+        az_config.nn_width, az_config.nn_depth, az_config.weight_decay,
-+        az_config.learning_rate, az_config.path, seed=args.seed,
-+        decouple_weight_decay=az_config.decouple_weight_decay,
++    az_model = SharedAlphaZeroModel(
++        az_network, az_config.learning_rate, az_config.weight_decay, transpose=transpose,
 +    )
 +    az_replay = replay_buffer.Buffer(args.replay_size, force_cpu=True, seed=args.seed)
-+    observation_size = int(np.prod(az_config.observation_shape))
++    az_evaluator = evaluator.AlphaZeroEvaluator(spiel_game, az_model)
 +
-+    class CountedInference:
-+        positions = 0
-+
-+        def inference(self, observations, *args, **kwargs):
-+            if np.size(observations) != observation_size:
-+                raise RuntimeError("AlphaZero inference must use singleton inputs")
-+            self.positions += 1
-+            return az_model.inference(observations, *args, **kwargs)
-+
-+        def __getattr__(self, name):
-+            return getattr(az_model, name)
-+
-+    az_inference = CountedInference()
-+    az_evaluator = evaluator.AlphaZeroEvaluator(spiel_game, az_inference)
++    class ArenaNodeLimit(Exception):
++        pass
 +
 +    class CountedMCTS(mcts.MCTSBot):
 +        """Observe first leaf visits while delegating MCTS to OpenSpiel."""
@@ -195,8 +277,15 @@
 +        network_nodes = 0
 +        terminal_nodes = 0
 +        terminal_revisits = 0
++        node_limit = None
++
++        @property
++        def nodes(self):
++            return self.network_nodes + self.terminal_nodes
 +
 +        def _apply_tree_policy(self, root, state):
++            if self.node_limit is not None and self.nodes >= self.node_limit:
++                raise ArenaNodeLimit(root)
 +            path, leaf = super()._apply_tree_policy(root, state)
 +            if path[-1].explore_count == 0:
 +                if leaf.is_terminal():
@@ -207,9 +296,19 @@
 +                self.terminal_revisits += 1
 +            return path, leaf
 +
-+    def make_az_bot(noise, seed):
++        def search_with_node_limit(self, state, limit):
++            # Stop before the next iteration, when the last backup is complete.
++            self.node_limit = self.nodes + limit
++            try:
++                return self.mcts_search(state)
++            except ArenaNodeLimit as stop:
++                return stop.args[0]
++            finally:
++                self.node_limit = None
++
++    def make_az_bot(noise, seed, *, simulations=None):
 +        return CountedMCTS(
-+            spiel_game, az_config.uct_c, az_config.max_simulations, az_evaluator,
++            spiel_game, az_config.uct_c, simulations or az_config.max_simulations, az_evaluator,
 +            solve=False, random_state=np.random.RandomState(seed),
 +            child_selection_fn=mcts.SearchNode.puct_value,
 +            dirichlet_noise=(az_config.policy_epsilon, az_config.policy_alpha) if noise else None,
@@ -243,6 +342,7 @@
 +        losses = train_network(
 +            prob_model, prob_replay, prob_config, prob_optimizer,
 +            sample_weight_mean=mean_weight,
++            outcome_loss_weight=args.outcome_loss_weight,
 +        )
 +        if not all(np.isfinite(loss) for loss in losses.values()):
 +            raise RuntimeError("ProbZero training produced a non-finite loss")
@@ -255,7 +355,7 @@
 +        nonlocal az_rng
 +        np.random.set_state(az_rng)
 +        started = process_time()
-+        positions_before = az_inference.positions
++        positions_before = az_model.positions
 +        for bot in az_bots:
 +            bot.network_nodes = bot.terminal_nodes = 0
 +            bot.terminal_revisits = 0
@@ -280,7 +380,7 @@
 +            az_counts.record_game(
 +                network_nodes, terminal_nodes, len(trajectory.states), len(trajectory.states),
 +            )
-+        az_counts.network_positions += az_inference.positions - positions_before
++        az_counts.network_positions += az_model.positions - positions_before
 +        az_counts.terminal_revisits += sum(bot.terminal_revisits for bot in az_bots)
 +        az_counts.search_cpu_seconds += process_time() - started
 +
@@ -294,54 +394,89 @@
 +        az_counts.train_cpu_seconds += process_time() - started
 +        az_rng = np.random.get_state()
 +
-+    def prob_action(state, search):
++    def prob_action(state, search, node_limit):
 +        if not search:
 +            prob_model.eval()
 +            with torch.no_grad():
 +                policy = prob_model(torch.from_numpy(state.encode()).float()[None])[0][0].numpy()
-+            return max(state.get_legal_actions(), key=policy.__getitem__)
++            return max(state.get_legal_actions(), key=policy.__getitem__), 0
 +        root = SearchNode(state)
 +        table = {state.hash(): root}
-+        for particles in [1] + [args.particles] * args.rounds:
++        work = SearchWork()
++
++        def run_round(particles):
 +            execute_simulation_batch(
 +                root, particles, prob_model, table, prob_config.temperature,
-+                prob_config.terminal_logit, inference_batch_size=1,
++                prob_config.terminal_logit, inference_batch_size=1, work=work,
 +            )
-+        policy = root.get_search_policy()
-+        return max(root.explored_actions, key=policy.__getitem__)
 +
-+    def arena(search, emit_game):
++        run_round(1)
++        if node_limit is None:
++            for _ in range(args.rounds):
++                run_round(args.particles)
++        else:
++            stalled = 0
++            while work.new_nodes < node_limit and stalled < 16:
++                before = work.new_nodes
++                run_round(min(args.particles, node_limit - before))
++                stalled = 0 if work.new_nodes > before else stalled + 1
++            if work.new_nodes > node_limit:
++                raise RuntimeError("ProbZero exceeded the shared arena node cap")
++        policy = root.get_search_policy()
++        return max(root.explored_actions, key=policy.__getitem__), work.new_nodes
++
++    def arena(search, node_limit, target):
 +        rng_state = np.random.get_state()
 +        np.random.seed((args.seed + 401) % (2**32))
-+        bot = make_az_bot(False, (args.seed + 401) % (2**32))
++        # Allow terminal revisits without requiring a fixed number of them.
++        simulations = None if node_limit is None else node_limit + az_config.max_simulations
++        bot = make_az_bot(False, (args.seed + 401) % (2**32), simulations=simulations)
++        az_evaluator.clear_cache()
 +        wins = 0
++        prob_total = az_total = prob_moves = az_moves = 0
 +        for opening in range(args.board_size ** 2):
 +            for prob_player in range(2):
 +                ps = prob_game.initial_state().apply(opening)
 +                azs = spiel_game.new_initial_state()
 +                azs.apply_action(map_action(opening, transpose))
++                prob_game_nodes = az_game_nodes = 0
 +                while True:
 +                    check_states(ps, azs, transpose)
 +                    if ps.is_terminal():
 +                        break
 +                    if ps.current_player == prob_player:
-+                        action = prob_action(ps, search)
++                        action, nodes = prob_action(ps, search, node_limit)
++                        prob_game_nodes += nodes
++                        prob_moves += 1
 +                    else:
 +                        if search:
-+                            az_action = bot.mcts_search(azs).best_child().action
++                            before = bot.nodes
++                            tree = (bot.mcts_search(azs) if node_limit is None else
++                                    bot.search_with_node_limit(azs, node_limit))
++                            az_action = tree.best_child().action
++                            az_game_nodes += bot.nodes - before
 +                        else:
 +                            az_action = max(az_evaluator.prior(azs), key=lambda entry: entry[1])[0]
++                        az_moves += 1
 +                        action = map_action(az_action, transpose)
 +                    ps = ps.apply(action)
 +                    azs.apply_action(map_action(action, transpose))
 +                win = int(azs.returns()[prob_player] == 1)
 +                wins += win
-+                emit_game(opening, prob_player, ps.move_count, win)
++                prob_total += prob_game_nodes
++                az_total += az_game_nodes
++                emit({
++                    "event": "game", "target": target, "search": search,
++                    "node_cap_per_move": node_limit,
++                    "opening": opening, "probzero_player": prob_player,
++                    "moves": ps.move_count, "probzero_win": bool(win),
++                    "probzero_arena_nodes": prob_game_nodes, "alphazero_arena_nodes": az_game_nodes,
++                })
 +        np.random.set_state(rng_state)
-+        return wins
++        return wins, prob_total, az_total, prob_moves, az_moves
 +
 +    with file_logger.FileLogger(str(args.output), "alpha_zero", True) as logger:
-+        for i, target in enumerate(args.budgets, 1):
++        for target in args.budgets:
 +            started = perf_counter()
 +            if prob_counts.nodes >= target or az_counts.nodes >= target:
 +                raise ValueError("A completed game crossed two milestones; space budgets farther apart")
@@ -352,7 +487,7 @@
 +            train_az(az_target, logger)
 +            relative_gap = abs(prob_counts.nodes - az_counts.nodes) / target
 +            torch.save(prob_model.state_dict(), args.output / f"probzero_{target}.pt")
-+            az_model.save_checkpoint(i)
++            torch.save(az_network.state_dict(), args.output / f"alphazero_{target}.pt")
 +            emit({
 +                "event": "training", "target": target, "prob_nodes": prob_counts.nodes,
 +                "az_target": az_target, "az_nodes": az_counts.nodes, "relative_gap": relative_gap,
@@ -360,18 +495,17 @@
 +                "probzero": asdict(prob_counts), "alphazero": asdict(az_counts),
 +                "probzero_losses": losses, "wall_seconds": perf_counter() - started,
 +            })
-+            for search in (False, True):
-+                def emit_game(opening, prob_player, moves, win, search=search):
-+                    emit({
-+                        "event": "game", "target": target, "search": search,
-+                        "opening": opening, "probzero_player": prob_player,
-+                        "moves": moves, "probzero_win": bool(win),
-+                    })
-+
-+                wins = arena(search, emit_game)
++            modes = [(False, None), (True, None)]
++            if target == args.budgets[-1]:
++                modes.extend((True, limit) for limit in args.arena_node_caps)
++            for search, limit in modes:
++                wins, prob_nodes, az_nodes, prob_moves, az_moves = arena(search, limit, target)
 +                games = 2 * args.board_size ** 2
 +                emit({
 +                    "event": "arena", "target": target, "search": search,
++                    "node_cap_per_move": limit,
++                    "probzero_nodes_per_move": prob_nodes / prob_moves,
++                    "alphazero_nodes_per_move": az_nodes / az_moves,
 +                    "probzero_wins": wins, "alphazero_wins": games - wins,
 +                    "games": games, "probzero_win_rate": wins / games,
 +                    "relative_training_node_gap": relative_gap,
@@ -386,19 +520,23 @@
 +    parser.add_argument("--board-size", type=int, default=5)
 +    parser.add_argument("--width", type=int, default=64)
 +    parser.add_argument("--depth", type=int, default=4)
++    parser.add_argument("--head-channels", type=int, default=16)
 +    parser.add_argument("--particles", type=int, default=32)
 +    parser.add_argument("--rounds", type=int, default=10)
 +    parser.add_argument("--simulations", type=int, default=40)
 +    parser.add_argument("--replay-size", type=int, default=100_000)
 +    parser.add_argument("--seed", type=int, default=12345)
 +    parser.add_argument("--max-gap", type=float, default=0.01)
++    parser.add_argument("--outcome-loss-weight", type=float, choices=(0.0, 1.0), default=1.0)
++    parser.add_argument("--arena-node-caps", nargs="+", type=int, default=[])
 +    parser.add_argument("--rules-only", action="store_true")
 +    args = parser.parse_args()
 +    if not args.rules_only and (not args.budgets or args.budgets != sorted(set(args.budgets))):
 +        parser.error("training requires strictly increasing --budgets")
 +    if (
 +        min(args.board_size, args.simulations) < 2
-+        or min(args.width, args.depth, args.particles, args.rounds, args.replay_size, *args.budgets) < 1
++        or min(args.width, args.depth, args.head_channels, args.particles, args.rounds, args.replay_size, *args.budgets) < 1
++        or any(cap < 2 for cap in args.arena_node_caps)
 +        or not 0 <= args.max_gap < 1 or not 0 <= args.seed < 2**32
 +    ):
 +        parser.error("check board size, simulations, positive counts, seed and max gap")
@@ -422,7 +560,7 @@
 +    main()
 --- a/probzero/search.py
 +++ b/probzero/search.py
-@@ -9,12 +9,19 @@
+@@ -9,12 +9,20 @@
  """
  
  import math
@@ -439,10 +577,11 @@
 +class SearchWork:
 +    network_positions: int = 0
 +    terminal_revisits: int = 0
++    new_nodes: int = 0
  
  
  # ── Numerical Helpers ────────────────────────────────────────────────────────
-@@ -44,6 +51,7 @@
+@@ -44,6 +52,7 @@
      transposition_table: Dict[int, SearchNode],
      eval_queue: List[SearchNode],
      tau: float = 1.0,
@@ -450,7 +589,7 @@
  ):
      """
      Phase 1: Route V particles down the search DAG via probabilistic sampling.
-@@ -67,6 +75,8 @@
+@@ -67,6 +76,8 @@
      # ── Terminal: no children to route to ────────────────────────────────
      if node.is_terminal:
          node.visits += V
@@ -459,7 +598,7 @@
          return V
  
      # ── Uninstantiated: queue for neural network evaluation ──────────────
-@@ -141,7 +151,7 @@
+@@ -141,7 +152,7 @@
          if v_count > 0 and action in node.children:
              vol += route_particles(
                  node.children[action], v_count,
@@ -468,7 +607,7 @@
              )
  
      # ── Expand from unexplored bucket ────────────────────────────────────
-@@ -293,6 +303,9 @@
+@@ -293,6 +304,9 @@
      tau: float = 1.0,
      terminal_logit: float = 10.0,
      device: str = "cpu",
@@ -478,7 +617,7 @@
  ):
      """
      Section S3: Execute a single simulation batch.
-@@ -311,11 +324,14 @@
+@@ -311,11 +325,14 @@
          tau: Temperature for backpropagation.
          terminal_logit: Hardcoded logit magnitude for terminal states.
          device: Torch device string.
@@ -494,7 +633,16 @@
  
      if not eval_queue:
          # All particles went to already-instantiated nodes
-@@ -350,13 +366,17 @@
+@@ -340,6 +357,8 @@
+             node.z = logit
+             node.v_net = logit
+             node.is_instantiated = True
++            if work is not None:
++                work.new_nodes += 1
+             node.on_terminal_path = True
+             node.visits = 1
+ 
+@@ -350,13 +369,17 @@
              batch_encodings.append(node.state.encode())
  
      # 3. Synchronous GPU/CPU forward pass
@@ -514,7 +662,7 @@
  
          # Move back to CPU
          policy_logits = policy_logits.cpu().numpy()
-@@ -364,7 +384,7 @@
+@@ -364,7 +387,7 @@
          outcome_logits = outcome_logits.cpu().numpy().squeeze(-1)
  
          # 4. Scatter outputs to nodes
@@ -523,6 +671,15 @@
              node.v = float(value_logits[i])
              node.z = float(outcome_logits[i])
              node.v_net = float(value_logits[i])
+@@ -380,6 +403,8 @@
+                 masked_logits[a] = raw_logits[a]
+ 
+             node.prior = softmax(masked_logits)
++            if work is not None and not node.is_instantiated:
++                work.new_nodes += 1
+             node.is_instantiated = True
+             node.visits = 1
+             for action in legal:
 --- a/training/self_play.py
 +++ b/training/self_play.py
 @@ -7,6 +7,7 @@
@@ -618,16 +775,17 @@
  
 --- a/training/trainer.py
 +++ b/training/trainer.py
-@@ -61,6 +61,8 @@
+@@ -61,6 +61,9 @@
      replay_buffer: ReplayBuffer,
      config: Config,
      optimizer: torch.optim.Optimizer,
 +    *,
 +    sample_weight_mean: Optional[float] = None,
++    outcome_loss_weight: float = 1.0,
  ) -> dict:
      """
      Phase 5: Train the neural network on the replay buffer.
-@@ -112,8 +114,11 @@
+@@ -112,8 +115,11 @@
  
              batch_size = states.shape[0]
  
@@ -641,3 +799,14 @@
              w_hat = weights / w_mean  # (batch,)
  
              # ── Policy Loss: Cross-Entropy over masked logits ────────────
+@@ -155,7 +161,9 @@
+             outcome_loss = (w_hat * is_terminal_path * L_outcome).sum() / num_terminal
+ 
+             # ── Total Loss ───────────────────────────────────────────────
+-            total_loss = policy_loss + value_loss + outcome_loss
++            total_loss = policy_loss + value_loss
++            if outcome_loss_weight:
++                total_loss = total_loss + outcome_loss_weight * outcome_loss
+ 
+             # ── Optimize ─────────────────────────────────────────────────
+             optimizer.zero_grad()
