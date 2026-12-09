@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/benchmark_open_spiel.py
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,416 @@
 +"""Sequential, CPU-only training comparison with OpenSpiel's AlphaZero."""
 +
 +import argparse
@@ -172,12 +172,13 @@
 +        decouple_weight_decay=az_config.decouple_weight_decay,
 +    )
 +    az_replay = replay_buffer.Buffer(args.replay_size, force_cpu=True, seed=args.seed)
++    observation_size = int(np.prod(az_config.observation_shape))
 +
 +    class CountedInference:
 +        positions = 0
 +
 +        def inference(self, observations, *args, **kwargs):
-+            if len(observations) != 1:
++            if np.size(observations) != observation_size:
 +                raise RuntimeError("AlphaZero inference must use singleton inputs")
 +            self.positions += 1
 +            return az_model.inference(observations, *args, **kwargs)
