@@ -29,18 +29,28 @@ jobs:
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
           python -m pip install -r requirements_aqua.txt
-      - name: Run matched-node 5x5 Hex benchmark
-        run: python -u benchmark_open_spiel.py --output benchmark-output --budgets 25000 50000 100000
+      - name: Validate shared encoding, training and arena caps
+        run: >-
+          python -u benchmark_open_spiel.py --output smoke-output --board-size 4
+          --width 8 --depth 1 --head-channels 4 --particles 4 --rounds 3
+          --simulations 8 --replay-size 256 --budgets 96 --arena-node-caps 8
+      - name: Run shared-architecture 4x4 Hex benchmark
+        run: >-
+          python -u benchmark_open_spiel.py --output benchmark-output --board-size 4
+          --width 64 --depth 4 --head-channels 16 --particles 16 --rounds 10
+          --simulations 40 --budgets 25000 50000 100000 --arena-node-caps 40 80 160
       - name: Summarize the benchmark
         if: always()
         run: |
           if test -f benchmark-output/benchmark.jsonl; then
-            jq -c 'select(.event == "training" or .event == "arena")' benchmark-output/benchmark.jsonl >> "$GITHUB_STEP_SUMMARY"
+            jq -c 'select(.event == "shared_network" or .event == "training" or .event == "arena")' benchmark-output/benchmark.jsonl >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: hex-cpu-benchmark
-          path: benchmark-output/
+          path: |
+            benchmark-output/
+            smoke-output/benchmark.jsonl
           if-no-files-found: ignore
           retention-days: 7
