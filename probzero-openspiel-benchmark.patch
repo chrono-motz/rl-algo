@@ -13,8 +13,8 @@
 +def encode_open_spiel_hex(observation, board_size, *, transpose=False):
 +    """Convert one no-swap OpenSpiel Hex position to ProbZero's two planes."""
 +    planes = np.asarray(observation, dtype=np.float32).reshape(3, board_size, board_size)
-+    stones = planes[1:]
-+    # Plain OpenSpiel observations use empty, black, white. Black starts.
++    # The OpenSpiel implementation uses player 0, player 1, then empty.
++    stones = planes[:2]
 +    if int(stones.sum()) % 2:
 +        stones = stones[::-1]
 +    if transpose:
