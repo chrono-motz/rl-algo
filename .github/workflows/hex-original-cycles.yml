@@ -1,0 +1,57 @@
+name: Hex original 100-cycle comparison
+on:
+  push:
+    branches: [codex/hex-cpu-benchmark]
+    paths: [.github/workflows/hex-original-cycles.yml, probzero-original-cycles.patch]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements_aqua.txt
+      - name: Apply the evaluation adapters and cycle observer
+        run: |
+          git apply --include=benchmark_open_spiel.py --include=benchmark_az_model.py probzero-openspiel-benchmark.patch
+          git apply --include=benchmark_az_model.py probzero-matched-work.patch
+          git apply probzero-original-cycles.patch
+          git diff --exit-code -- probzero network training/self_play.py
+          git diff -- training/trainer.py
+      - name: Verify two full self-play and training cycles
+        run: |
+          python -u benchmark_original_cycles.py --output smoke-cycles --cycles 2 --games 2 --arena-every 1 --arena-simulations 4
+          jq -se '[.[] | select(.event == "cycle")] | length == 2 and all(.[]; .probzero_samples > 0 and .alphazero_samples > 0 and .probzero_forward_calls < .probzero_cumulative_positions)' smoke-cycles/cycles.jsonl
+      - name: Run 100 original no-replay training cycles
+        run: |
+          python -u benchmark_original_cycles.py --output original-cycles
+          jq -se '[.[] | select(.event == "cycle")] | length == 100 and last.cycle == 100' original-cycles/cycles.jsonl
+      - name: Publish available results
+        if: always()
+        run: |
+          if [[ -f original-cycles/cycles.jsonl ]]; then
+            {
+              echo '| Cycle | ProbZero wins | Arena games | ProbZero network positions | AlphaZero network positions |'
+              echo '|---:|---:|---:|---:|---:|'
+              jq -sr '. as $rows | .[] | select(.event == "arena") | . as $arena | $rows[] | select(.event == "cycle" and .cycle == $arena.cycle) | [.cycle, $arena.probzero_wins, $arena.games, .probzero_cumulative_positions, .alphazero_cumulative_positions] | "| " + (map(tostring) | join(" | ")) + " |"' original-cycles/cycles.jsonl
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex-original-cycles
+          path: |
+            original-cycles/**/*.pt
+            original-cycles/cycles.jsonl
+            smoke-cycles/cycles.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
