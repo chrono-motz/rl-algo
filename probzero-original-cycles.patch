@@ -1,0 +1,223 @@
+--- a/training/trainer.py
++++ b/training/trainer.py
+@@ -267,7 +267,7 @@
+             self.start_cycle = int(checkpoint.get("cycle", 0)) + 1
+ 
+ 
+-    def run(self):
++    def run(self, *, on_cycle_end=None):
+         """Execute the full synchronous training loop."""
+         print(f"╔══════════════════════════════════════════════════════╗")
+         print(f"║          ProbZero Training — {self.config.board_size}×{self.config.board_size} Hex" +
+@@ -358,5 +358,8 @@
+                 torch.save(checkpoint, ckpt_path)
+                 print(f"  → Checkpoint saved: {ckpt_path}")
+ 
++            if on_cycle_end is not None:
++                on_cycle_end(cycle, len(cycle_samples))
++
+         print("\n✓ Training complete!")
+         return self.model
+--- /dev/null
++++ b/benchmark_original_cycles.py
+@@ -0,0 +1,200 @@
++"""Run the native no-replay ProbZero loop beside budget-matched OpenSpiel."""
++
++import argparse
++from copy import deepcopy
++import json
++from pathlib import Path
++from time import perf_counter
++from types import SimpleNamespace
++
++from benchmark_open_spiel import configure_cpu
++
++
++def run(args, emit):
++    configure_cpu()
++    import numpy as np
++    import pyspiel
++    import torch
++    from open_spiel.python.algorithms import mcts
++    from open_spiel.python.algorithms.alpha_zero import alpha_zero
++    from open_spiel.python.algorithms.alpha_zero.evaluator import AlphaZeroEvaluator
++    from open_spiel.python.utils.file_logger import FileLogger
++
++    from benchmark_az_model import SharedAlphaZeroModel, encode_open_spiel_hex
++    from config import Config
++    from hex.game import HexGame
++    from training.trainer import SynchronousTrainingLoop
++
++    torch.set_num_threads(1)
++    torch.set_num_interop_threads(1)
++    torch.manual_seed(args.seed)
++    np.random.seed(args.seed)
++    game = pyspiel.load_game("hex", {"board_size": 4, "swap": False, "plain_obs_tensor": True})
++    prob_game = HexGame(4)
++    rules_rng = np.random.default_rng(0)
++    for _ in range(32):
++        state, native = game.new_initial_state(), prob_game.initial_state()
++        while not state.is_terminal():
++            if sorted(state.legal_actions()) != native.get_legal_actions() or not np.array_equal(
++                encode_open_spiel_hex(state.observation_tensor(), 4), native.encode(),
++            ):
++                raise RuntimeError("Hex action mapping or board encoding differs")
++            action = int(rules_rng.choice(state.legal_actions()))
++            state.apply_action(action)
++            native = native.apply(action)
++            if state.is_terminal() != native.is_terminal():
++                raise RuntimeError("Hex terminal status differs")
++        if state.returns()[native.current_player] != native.get_outcome():
++            raise RuntimeError("Hex terminal outcome differs")
++
++    config = Config(
++        board_size=4, num_channels=64, num_res_blocks=4, head_channels=16,
++        num_particles=16, num_batches=10, device="cpu", seed=args.seed,
++        num_cycles=args.cycles, games_per_cycle=args.games, checkpoint_every=args.arena_every,
++        use_replay_buffer=False, checkpoint_dir=str(args.output / "probzero"),
++    )
++    original = SynchronousTrainingLoop(config)
++    alpha = SharedAlphaZeroModel(deepcopy(original.model), config.learning_rate, config.weight_decay)
++
++    class ProbPredictor(SharedAlphaZeroModel):
++        def inference(self, observation, legals_mask):
++            value, policies = super().inference(observation, legals_mask)
++            stones = np.asarray(observation).reshape(3, 4, 4)[:2]
++            return (-value if int(stones.sum()) % 2 else value), policies
++
++    prob_eval = ProbPredictor(original.model, config.learning_rate, config.weight_decay)
++    alpha_eval = SharedAlphaZeroModel(alpha.model, config.learning_rate, config.weight_decay)
++    alpha_evaluator = AlphaZeroEvaluator(game, alpha)
++    alpha_rng = np.random.RandomState(args.seed).get_state()
++    shuffle_rng = np.random.default_rng(args.seed)
++    prob_calls = prob_positions = 0
++    prior_prob_positions = prior_alpha_positions = 0
++    alpha_games = 0
++    counting = True
++    cycle_started = perf_counter()
++
++    def count_self_play(module, inputs):
++        nonlocal prob_calls, prob_positions
++        if counting and not module.training:
++            prob_calls += 1
++            prob_positions += inputs[0].shape[0]
++
++    def bot(evaluator, simulations, seed, noise=None):
++        return mcts.MCTSBot(
++            game, 1.41, simulations, evaluator, solve=False,
++            random_state=np.random.RandomState(seed), child_selection_fn=mcts.SearchNode.puct_value,
++            dirichlet_noise=noise, dont_return_chance_node=True,
++        )
++
++    alpha_bots = [bot(alpha_evaluator, 40, args.seed + i, (0.25, 1.0)) for i in range(2)]
++
++    def arena(cycle):
++        wins = 0
++        for opening in game.new_initial_state().legal_actions():
++            for prob_player in (0, 1):
++                state = game.new_initial_state()
++                state.apply_action(opening)
++                players = [
++                    bot(AlphaZeroEvaluator(game, predictor), args.arena_simulations, 12746 + opening)
++                    for predictor in (prob_eval, alpha_eval)
++                ]
++                while not state.is_terminal():
++                    player = players[int(state.current_player() != prob_player)]
++                    state.apply_action(player.mcts_search(state).best_child().action)
++                win = int(state.returns()[prob_player] == 1)
++                wins += win
++                emit({
++                    "event": "game", "cycle": cycle, "opening": opening,
++                    "probzero_player": prob_player, "probzero_win": bool(win),
++                })
++        emit({"event": "arena", "cycle": cycle, "probzero_wins": wins, "games": 32})
++
++    def after_cycle(cycle, prob_samples):
++        nonlocal counting, alpha_rng, alpha_games, prior_prob_positions, prior_alpha_positions, cycle_started
++        prob_seconds = perf_counter() - cycle_started
++        if prob_positions <= prior_prob_positions or prob_samples < 1:
++            raise RuntimeError("The native ProbZero cycle generated no measured data")
++        if alpha.positions != prior_alpha_positions:
++            raise RuntimeError("AlphaZero self-play counter changed outside collection")
++        counting = False
++        original_rng = np.random.get_state()
++        start = perf_counter()
++        np.random.set_state(alpha_rng)
++        fresh = []
++        previous_games = alpha_games
++        try:
++            while alpha.positions < prob_positions or not fresh:
++                trajectory = alpha_zero._play_game(logger, alpha_games + 1, game, alpha_bots, 1.0, 2)
++                if not trajectory.states:
++                    raise RuntimeError("Empty OpenSpiel trajectory")
++                fresh.extend(
++                    SimpleNamespace(
++                        observation=state.observation, legals_mask=state.legals_mask,
++                        policy=state.policy, value=trajectory.returns[0],
++                    )
++                    for state in trajectory.states
++                )
++                alpha_games += 1
++            alpha_rng = np.random.get_state()
++        finally:
++            np.random.set_state(original_rng)
++        order = shuffle_rng.permutation(len(fresh))
++        for offset in range(0, len(order), config.batch_size):
++            batch = [fresh[index] for index in order[offset:offset + config.batch_size]]
++            if not all(np.isfinite(value) for value in vars(alpha.update_batch(batch)).values()):
++                raise RuntimeError("Nonfinite AlphaZero losses")
++        alpha_evaluator.clear_cache()
++        alpha_seconds = perf_counter() - start
++        emit({
++            "event": "cycle", "cycle": cycle, "probzero_samples": prob_samples,
++            "alphazero_samples": len(fresh), "probzero_games": config.games_per_cycle,
++            "alphazero_games": alpha_games - previous_games,
++            "probzero_cycle_positions": prob_positions - prior_prob_positions,
++            "alphazero_cycle_positions": alpha.positions - prior_alpha_positions,
++            "probzero_cumulative_positions": prob_positions, "probzero_forward_calls": prob_calls,
++            "alphazero_cumulative_positions": alpha.positions,
++            "probzero_seconds": prob_seconds, "alphazero_seconds": alpha_seconds,
++        })
++        if cycle % args.arena_every == 0 or cycle == args.cycles:
++            torch.save(alpha.model.state_dict(), args.output / f"alphazero_cycle_{cycle}.pt")
++            arena(cycle)
++        prior_prob_positions, prior_alpha_positions = prob_positions, alpha.positions
++        counting = True
++        cycle_started = perf_counter()
++
++    emit({
++        "event": "configuration", "seed": args.seed, "cycles": args.cycles,
++        "probzero_games_per_cycle": args.games, "architecture": [64, 4, 16],
++        "probzero_particles": 16, "probzero_search_rounds": 10, "alphazero_search_simulations": 40,
++        "training_batch_size": config.batch_size, "use_replay_buffer": False,
++        "arena_every": args.arena_every, "arena_simulations": args.arena_simulations,
++    })
++    with FileLogger(str(args.output), "alpha_zero", True) as logger:
++        with original.model.register_forward_pre_hook(count_self_play):
++            original.run(on_cycle_end=after_cycle)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--seed", type=int, default=12345)
++    parser.add_argument("--cycles", type=int, default=100)
++    parser.add_argument("--games", type=int, default=20)
++    parser.add_argument("--arena-every", type=int, default=5)
++    parser.add_argument("--arena-simulations", type=int, default=80)
++    args = parser.parse_args()
++    if min(args.cycles, args.games, args.arena_every) < 1 or args.arena_simulations < 2:
++        parser.error("Use positive counts and at least two arena simulations")
++    args.output.mkdir(parents=True, exist_ok=False)
++    with (args.output / "cycles.jsonl").open("x", buffering=1, encoding="utf-8") as log:
++        def emit(record):
++            line = json.dumps(record, allow_nan=False)
++            log.write(line + "\n")
++            if record["event"] != "game":
++                print(line, flush=True)
++
++        run(args, emit)
++
++
++if __name__ == "__main__":
++    main()
