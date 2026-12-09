@@ -1,0 +1,209 @@
+--- a/benchmark_matched_work.py
++++ b/benchmark_matched_work.py
+@@ -2,8 +2,9 @@
+ 
+ import argparse
+ from collections import deque
+-from dataclasses import asdict, dataclass
++from dataclasses import asdict, dataclass, replace
+ import json
++from math import ceil
+ from pathlib import Path
+ from time import process_time
+ from types import SimpleNamespace
+@@ -69,7 +70,7 @@
+     config = Config(
+         board_size=4, device="cpu", num_channels=64, num_res_blocks=4, head_channels=16,
+         num_particles=16, num_batches=10, batch_size=args.batch_size, epochs_per_cycle=1,
+-        replay_buffer_size=100_000, seed=args.seed,
++        replay_buffer_size=max(100_000, args.budgets[-1] + 4096), seed=args.seed,
+     )
+     initial = ProbZeroNet(4, 64, 4, 16).state_dict()
+ 
+@@ -95,8 +96,9 @@
+         )
+ 
+     class ProbTraining:
+-        def __init__(self, played_only):
++        def __init__(self, played_only, min_visits=1):
+             self.played_only = played_only
++            self.config = replace(config, min_visit_threshold=min_visits)
+             self.network = make_model(initial)
+             self.predictor = make_predictor(self.network, ProbPredictor)
+             self.optimizer = self.predictor.optimizer
+@@ -110,10 +112,10 @@
+             while self.work.network_positions < target:
+                 stats = SelfPlayStats()
+                 samples = self_play_trajectory(
+-                    self.network, config, inference_batch_size=1, stats=stats,
++                    self.network, self.config, inference_batch_size=1, stats=stats,
+                     played_only=self.played_only,
+                 )
+-                if stats.network_positions == 0 or not samples:
++                if stats.network_positions == 0:
+                     raise RuntimeError("Empty ProbZero game")
+                 if self.played_only and len(samples) != stats.moves:
+                     raise RuntimeError("Replay must contain exactly one sample per played move")
+@@ -126,6 +128,8 @@
+             self.rng = np.random.get_state()
+ 
+         def update(self, steps):
++            if not self.replay.buffer:
++                raise RuntimeError("ProbZero has no retained examples")
+             mean_weight = sum(sample.weight for sample in self.replay.buffer) / len(self.replay)
+             return train_network(
+                 self.network, self.replay, config, self.optimizer,
+@@ -167,8 +171,13 @@
+ 
+         def update(self, steps):
+             replay = list(self.replay)
+-            for _ in range(steps):
+-                batch = [replay[i] for i in self.rng.integers(len(replay), size=args.batch_size)]
++            if steps is None:
++                order = self.rng.permutation(len(replay))
++                batches = (order[i:i + args.batch_size] for i in range(0, len(order), args.batch_size))
++            else:
++                batches = (self.rng.integers(len(replay), size=args.batch_size) for _ in range(steps))
++            for indices in batches:
++                batch = [replay[i] for i in indices]
+                 losses = asdict(self.predictor.update_batch(batch))
+                 if not all(np.isfinite(value) for value in losses.values()):
+                     raise RuntimeError("Non-finite AlphaZero loss")
+@@ -208,9 +217,10 @@
+         "anchor": "AlphaZero 100k, run 48284975650",
+     })
+     with file_logger.FileLogger(str(args.output), "alpha_zero", True) as logger:
++        ablation = f"visits_{args.min_visits}" if args.exhaustive else "played_only"
+         arms = {
+             "full_tree": ProbTraining(played_only=False),
+-            "played_only": ProbTraining(played_only=True),
++            ablation: ProbTraining(played_only=not args.exhaustive, min_visits=args.min_visits),
+             "alphazero": AlphaTraining(logger),
+         }
+         for target, steps in zip(args.budgets, args.steps):
+@@ -220,12 +230,18 @@
+                 arm.work.search_cpu_seconds += process_time() - start
+                 torch.manual_seed(args.seed + target)
+                 start = process_time()
+-                losses = arm.update(steps)
++                if args.exhaustive and len(arm.replay) != arm.work.examples:
++                    raise RuntimeError(f"{name} evicted retained positions before training")
++                losses = arm.update(None if args.exhaustive else steps)
+                 arm.work.train_cpu_seconds += process_time() - start
+                 if not all(np.isfinite(value) for value in losses.values()):
+                     raise RuntimeError(f"Non-finite {name} loss")
+-                arm.work.updates += steps
+-                arm.work.processed_examples += steps * args.batch_size
++                if args.exhaustive:
++                    arm.work.updates += ceil(len(arm.replay) / args.batch_size)
++                    arm.work.processed_examples += len(arm.replay)
++                else:
++                    arm.work.updates += steps
++                    arm.work.processed_examples += steps * args.batch_size
+                 parameter = next(arm.predictor.model.parameters())
+                 actual_updates = int(arm.predictor.optimizer.state[parameter]["step"].item())
+                 if actual_updates != arm.work.updates:
+@@ -242,8 +258,10 @@
+             })
+             for name, arm in arms.items():
+                 arena(arm.predictor, anchor, target, (name, "fixed_alphazero"))
+-            for other in ("played_only", "alphazero"):
++            for other in (ablation, "alphazero"):
+                 arena(arms["full_tree"].predictor, arms[other].predictor, target, ("full_tree", other))
++            if args.exhaustive:
++                arena(arms[ablation].predictor, arms["alphazero"].predictor, target, (ablation, "alphazero"))
+ 
+ 
+ def main():
+@@ -255,12 +273,18 @@
+     parser.add_argument("--steps", nargs="+", type=int, default=[250, 250, 500])
+     parser.add_argument("--batch-size", type=int, default=16)
+     parser.add_argument("--arena-simulations", type=int, default=80)
++    parser.add_argument("--exhaustive", action="store_true", help="Train on every retained replay entry once per checkpoint")
++    parser.add_argument("--min-visits", type=int, default=1)
+     args = parser.parse_args()
+     if (
+-        args.budgets != sorted(set(args.budgets)) or len(args.budgets) != len(args.steps)
++        args.budgets != sorted(set(args.budgets))
++        or (not args.exhaustive and len(args.budgets) != len(args.steps))
+         or min(*args.budgets, *args.steps, args.batch_size) < 1 or args.arena_simulations < 2
++        or (args.exhaustive and args.min_visits < 2) or (not args.exhaustive and args.min_visits != 1)
+     ):
+-        parser.error("Use increasing positive budgets, positive steps, and at least two simulations")
++        parser.error("Use increasing budgets and set --min-visits above one only with --exhaustive")
++    if args.exhaustive:
++        args.steps = [None] * len(args.budgets)
+     args.output.mkdir(parents=True, exist_ok=False)
+     with (args.output / "matched_work.jsonl").open("x", encoding="utf-8", buffering=1) as log:
+         def emit(record):
+--- /dev/null
++++ b/summarize_full_replay.py
+@@ -0,0 +1,68 @@
++"""Audit exhaustive replay and summarize the cross-seed results."""
++
++import json
++from math import ceil
++from pathlib import Path
++from statistics import mean, stdev
++import sys
++
++
++def main(paths):
++    rows = {}
++    for path in paths:
++        records = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
++        seed = records[0]["seed"]
++        options = records[0]["options"]
++        if seed in rows or not options["exhaustive"] or options["min_visits"] != 5:
++            raise ValueError(f"Unexpected run configuration for {path}")
++        rows[seed] = records
++        totals = {}
++        trained = {(r["target"], r["arm"]): r for r in records if r["event"] == "training"}
++        for target in options["budgets"]:
++            for arm in ("full_tree", "visits_5", "alphazero"):
++                row = trained[target, arm]
++                steps, draws = totals.get(arm, (0, 0))
++                retained = row["replay_size"]
++                totals[arm] = (steps + ceil(retained / options["batch_size"]), draws + retained)
++                if (
++                    row["examples"] != retained or row["network_positions"] < target
++                    or totals[arm] != (row["updates"], row["processed_examples"])
++                ):
++                    raise ValueError(f"Invalid replay coverage for {seed}, {target}, {arm}")
++
++    seeds = sorted(rows)
++    print("Training seeds:", ", ".join(map(str, seeds)))
++    print()
++    for event in ("arena", "training"):
++        stats = {}
++        for seed in seeds:
++            for row in rows[seed]:
++                if row["event"] == event:
++                    name = row["arm"] if event == "training" else f'{row["first"]} vs {row["second"]}'
++                    stats.setdefault((row["target"], name), []).append(row)
++        if event == "arena":
++            print("| Network-evaluation target | Match | Wins by seed | Mean win rate | Seed SD |")
++            print("|---:|---|---|---:|---:|")
++        else:
++            print("| Network-evaluation target | Arm | Mean evaluations | Mean retained | Mean training draws | Mean updates | Search CPU s | Train CPU s |")
++            print("|---:|---|---:|---:|---:|---:|---:|---:|")
++        for (target, name), entries in stats.items():
++            if len(entries) != len(seeds):
++                raise ValueError(f"Missing result for {target}, {name}")
++            if event == "arena":
++                wins = [row["first_wins"] for row in entries]
++                rates = [row["first_wins"] / row["games"] for row in entries]
++                per_seed = ", ".join(map(str, wins))
++                spread = f"{stdev(rates):.1%}" if len(rates) > 1 else "-"
++                print(f"| {target:,} | {name} | {per_seed} | {mean(rates):.1%} | {spread} |")
++            else:
++                fields = ("network_positions", "replay_size", "processed_examples", "updates")
++                amounts = " | ".join(f"{mean(r[field] for r in entries):,.0f}" for field in fields)
++                search = mean(r["search_cpu_seconds"] for r in entries)
++                train = mean(r["train_cpu_seconds"] for r in entries)
++                print(f"| {target:,} | {name} | {amounts} | {search:.1f} | {train:.1f} |")
++        print()
++
++
++if __name__ == "__main__":
++    main(sys.argv[1:])
