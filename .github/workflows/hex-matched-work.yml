@@ -1,0 +1,113 @@
+name: Hex matched training work
+
+on:
+  push:
+    branches: [codex/hex-cpu-benchmark]
+    paths:
+      - .github/workflows/hex-matched-work.yml
+      - probzero-matched-work.patch
+      - summarize_matched_work.py
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex-cpu-benchmark
+          path: saved-benchmark
+          run-id: 48284975650
+          github-token: ${{ github.token }}
+      - name: Install the pinned CPU dependencies
+        run: |
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements_aqua.txt
+      - name: Smoke test all three training arms
+        run: |
+          git apply probzero-openspiel-benchmark.patch
+          git apply probzero-matched-work.patch
+          anchor="$(find saved-benchmark -name alphazero_100000.pt -print -quit)"
+          test -s "$anchor"
+          python -u benchmark_matched_work.py --anchor "$anchor" --seed 12345 --output smoke-output --budgets 2500 5000 --steps 2 3 --arena-simulations 4
+          python summarize_matched_work.py smoke-output/matched_work.jsonl >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matched-work-smoke
+          path: smoke-output/matched_work.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
+
+  train:
+    needs: smoke
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567, 45678, 56789]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex-cpu-benchmark
+          path: saved-benchmark
+          run-id: 48284975650
+          github-token: ${{ github.token }}
+      - name: Install the pinned CPU dependencies
+        run: |
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements_aqua.txt
+      - name: Run matched training and common PUCT evaluation
+        env:
+          TRAIN_SEED: ${{ matrix.seed }}
+        run: |
+          git apply probzero-openspiel-benchmark.patch
+          git apply probzero-matched-work.patch
+          anchor="$(find saved-benchmark -name alphazero_100000.pt -print -quit)"
+          test -s "$anchor"
+          python -u benchmark_matched_work.py --anchor "$anchor" --seed "$TRAIN_SEED" --output matched-output
+          python summarize_matched_work.py matched-output/matched_work.jsonl >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: matched-work-seed-${{ matrix.seed }}
+          path: matched-output/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  summarize:
+    needs: train
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: matched-work-seed-*
+          path: all-seeds
+      - name: Publish the combined results
+        run: |
+          python3 summarize_matched_work.py all-seeds/*/matched_work.jsonl --require-seeds 5 | tee aggregate.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: matched-work-summary
+          path: aggregate.md
+          retention-days: 14
