@@ -1,0 +1,59 @@
+name: Hex common PUCT evaluation
+
+on:
+  push:
+    branches: [codex/hex-cpu-benchmark]
+    paths:
+      - .github/workflows/hex-common-puct.yml
+      - benchmark_puct.py
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Download matched-network checkpoints
+        uses: actions/download-artifact@v4
+        with:
+          name: hex-cpu-benchmark
+          path: saved-benchmark
+          run-id: 48284975650
+          github-token: ${{ github.token }}
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install open_spiel==2.0.2
+      - name: Evaluate checkpoints with identical PUCT
+        run: |
+          git apply --check probzero-openspiel-benchmark.patch
+          git apply probzero-openspiel-benchmark.patch
+          checkpoint_dir="$(dirname "$(find saved-benchmark -name probzero_100000.pt -print -quit)")"
+          python -u benchmark_puct.py --checkpoints "$checkpoint_dir" --output puct-output
+      - name: Summarize completed arenas
+        if: always()
+        run: |
+          if [[ -f puct-output/results.jsonl ]]; then
+            {
+              echo '| Training node target | Simulations per move | ProbZero wins | AlphaZero wins |'
+              echo '|---:|---:|---:|---:|'
+              jq -r 'select(.event == "arena") | [.milestone, .simulations, .probzero_wins, .alphazero_wins] | "| " + (map(tostring) | join(" | ")) + " |"' puct-output/results.jsonl
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload evaluation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hex-common-puct-results
+          path: puct-output/results.jsonl
+          retention-days: 7
+          if-no-files-found: ignore
