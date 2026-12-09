@@ -1,0 +1,47 @@
+name: Hex CPU benchmark
+
+on:
+  push:
+    branches: ['codex/hex-cpu-benchmark']
+    paths:
+      - '.github/workflows/hex-benchmark.yml'
+      - 'probzero-openspiel-benchmark.patch'
+      - 'requirements_aqua.txt'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Apply benchmark patch
+        run: git apply --check probzero-openspiel-benchmark.patch && git apply probzero-openspiel-benchmark.patch
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0
+          python -m pip install -r requirements_aqua.txt
+      - name: Run 5x5 Hex calibration
+        run: python -u benchmark_open_spiel.py --output benchmark-output --budgets 10000
+      - name: Summarize the calibration
+        if: always()
+        run: |
+          if test -f benchmark-output/benchmark.jsonl; then
+            jq -c 'select(.event == "training" or .event == "arena")' benchmark-output/benchmark.jsonl >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex-cpu-benchmark
+          path: benchmark-output/
+          if-no-files-found: ignore
+          retention-days: 7
