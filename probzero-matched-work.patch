@@ -125,7 +125,7 @@
          (policy_loss + value_loss + l2_loss).backward()
 --- /dev/null
 +++ b/benchmark_matched_work.py
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,276 @@
 +"""Compare three Hex training arms at matched network and optimizer work."""
 +
 +import argparse
@@ -143,6 +143,7 @@
 +class TrainingWork:
 +    network_positions: int = 0
 +    games: int = 0
++    zero_forward_games: int = 0
 +    examples: int = 0
 +    outcome_examples: int = 0
 +    single_visit_examples: int = 0
@@ -278,8 +279,10 @@
 +                    self.logger, self.work.games + 1, game, self.bots, 1.0, 2,
 +                )
 +                evaluated = self.predictor.positions - before
-+                if not trajectory.states or evaluated == 0:
-+                    raise RuntimeError("Empty AlphaZero game")
++                if not trajectory.states:
++                    raise RuntimeError("AlphaZero game contained no played states")
++                # In 4x4 Hex, a complete game can be served from the evaluator cache.
++                self.work.zero_forward_games += int(evaluated == 0)
 +                for state in trajectory.states:
 +                    self.replay.append(SimpleNamespace(
 +                        observation=state.observation, legals_mask=state.legals_mask,
