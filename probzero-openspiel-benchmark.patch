@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/benchmark_open_spiel.py
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,419 @@
 +"""Sequential, CPU-only training comparison with OpenSpiel's AlphaZero."""
 +
 +import argparse
@@ -346,13 +346,16 @@
 +            if prob_counts.nodes >= target or az_counts.nodes >= target:
 +                raise ValueError("A completed game crossed two milestones; space budgets farther apart")
 +            losses = train_prob(target)
-+            train_az(target, logger)
++            # Finish whole AlphaZero games at the usual per-move search limit.
++            # Matching ProbZero's realized count bounds the gap by one AlphaZero game.
++            az_target = prob_counts.nodes
++            train_az(az_target, logger)
 +            relative_gap = abs(prob_counts.nodes - az_counts.nodes) / target
 +            torch.save(prob_model.state_dict(), args.output / f"probzero_{target}.pt")
 +            az_model.save_checkpoint(i)
 +            emit({
 +                "event": "training", "target": target, "prob_nodes": prob_counts.nodes,
-+                "az_nodes": az_counts.nodes, "relative_gap": relative_gap,
++                "az_target": az_target, "az_nodes": az_counts.nodes, "relative_gap": relative_gap,
 +                "within_node_tolerance": relative_gap <= args.max_gap,
 +                "probzero": asdict(prob_counts), "alphazero": asdict(az_counts),
 +                "probzero_losses": losses, "wall_seconds": perf_counter() - started,
