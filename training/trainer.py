@@ -16,9 +16,11 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from typing import List, Optional, Tuple
 from collections import deque
+from random import Random
 
 from config import Config
 from network.model import ProbZeroNet
+from training.batch_sampler import WeightBalancedBatchSampler
 from training.self_play import TrainingSample, self_play_trajectory
 
 
@@ -43,13 +45,14 @@ class ReplayBuffer(Dataset):
 
     def __getitem__(self, idx: int) -> Tuple:
         sample = self.buffer[idx]
+        policy_mask = sample.policy_mask if sample.policy_mask is not None else sample.legal_mask
         return (
             torch.tensor(sample.state_encoding, dtype=torch.float32),
             torch.tensor(sample.search_policy, dtype=torch.float32),
             torch.tensor(sample.value_logit, dtype=torch.float32),
             torch.tensor(sample.outcome_logit, dtype=torch.float32),
             torch.tensor(sample.weight, dtype=torch.float32),
-            torch.tensor(sample.legal_mask, dtype=torch.float32),
+            torch.tensor(policy_mask, dtype=torch.float32),
             torch.tensor(float(sample.on_terminal_path), dtype=torch.float32),
         )
 
@@ -86,13 +89,22 @@ def train_network(
     if len(replay_buffer) == 0:
         return {"policy_loss": 0, "value_loss": 0, "outcome_loss": 0, "total_loss": 0}
 
-    dataloader = DataLoader(
-        replay_buffer,
-        batch_size=config.batch_size,
-        shuffle=True,
-        drop_last=False,
-        num_workers=0,
-    )
+    if config.balance_batch_weights:
+        seed = torch.randint(0, 2**32, ()).item()
+        batch_sampler = WeightBalancedBatchSampler(
+            (sample.weight for sample in replay_buffer.buffer),
+            config.batch_size,
+            Random(seed),
+        )
+        dataloader = DataLoader(replay_buffer, batch_sampler=batch_sampler, num_workers=0)
+    else:
+        dataloader = DataLoader(
+            replay_buffer,
+            batch_size=config.batch_size,
+            shuffle=True,
+            drop_last=False,
+            num_workers=0,
+        )
 
     total_policy_loss = 0.0
     total_value_loss = 0.0
@@ -117,10 +129,9 @@ def train_network(
             w_hat = weights / w_mean  # (batch,)
 
             # ── Policy Loss: Cross-Entropy over masked logits ────────────
-            # Mask illegal moves to -inf
-            illegal_mask = (masks < 0.5)  # True where illegal
+            excluded_moves = masks < 0.5
             masked_logits = pred_policy.clone()
-            masked_logits[illegal_mask] = float('-inf')
+            masked_logits[excluded_moves] = float('-inf')
 
             # Cross-entropy: -Σ π(a) · log(softmax(p̂_a))
             log_probs = F.log_softmax(masked_logits, dim=-1)
@@ -133,26 +144,32 @@ def train_network(
             # ── Value Loss: Binary Cross-Entropy ─────────────────────────
             # Map targets to probability space, use logits-based BCE for
             # numerical stability (handles extreme logit values gracefully)
-            p_v = torch.sigmoid(target_values)
+            # sigmoid(2x) = (1 + tanh(x)) / 2 in the binary Hex representation.
+            logit_scale = 2.0 if config.binary_hex_targets else 1.0
+            p_v = torch.sigmoid(logit_scale * target_values)
 
             # F.binary_cross_entropy_with_logits is stable: it uses
             # log-sum-exp internally instead of log(sigmoid(x))
             L_value = F.binary_cross_entropy_with_logits(
-                pred_value, p_v, reduction='none'
+                logit_scale * pred_value, p_v, reduction='none'
             )  # (batch,)
 
             value_loss = (w_hat * L_value).sum() / batch_size
 
             # ── Outcome Loss: BCE (only terminal-path samples) ───────────
-            p_z = torch.sigmoid(target_outcomes)
+            p_z = torch.sigmoid(logit_scale * target_outcomes)
 
             L_outcome = F.binary_cross_entropy_with_logits(
-                pred_outcome, p_z, reduction='none'
+                logit_scale * pred_outcome, p_z, reduction='none'
             )  # (batch,)
 
             # Apply only to terminal-path samples
-            num_terminal = is_terminal_path.sum().clamp(min=1e-8)
-            outcome_loss = (w_hat * is_terminal_path * L_outcome).sum() / num_terminal
+            if config.normalize_outcome_weights:
+                valid_weights = weights * is_terminal_path
+                outcome_loss = (valid_weights * L_outcome).sum() / valid_weights.sum().clamp(min=1e-8)
+            else:
+                num_terminal = is_terminal_path.sum().clamp(min=1e-8)
+                outcome_loss = (w_hat * is_terminal_path * L_outcome).sum() / num_terminal
 
             # ── Total Loss ───────────────────────────────────────────────
             total_loss = policy_loss + value_loss + outcome_loss
@@ -294,14 +311,10 @@ class SynchronousTrainingLoop:
             print(f"[Cycle {cycle}/{self.config.num_cycles}] Self-play...", end=" ", flush=True)
 
             cycle_samples: List[TrainingSample] = []
-            game_lengths = []
 
             for g in range(self.config.games_per_cycle):
                 samples = self_play_trajectory(self.model, self.config)
                 cycle_samples.extend(samples)
-
-                # Track game length from sample count (rough proxy)
-                game_lengths.append(len(samples))
 
             if self.config.use_replay_buffer:
                 assert self.replay_buffer is not None

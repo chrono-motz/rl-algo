@@ -3,3 +3,9 @@ checkpoints/
 venv/
 .vscode/
 hpce/
+.venv/
+.pytest_cache/
+cycle_data/
+worker_logs/
+bvb_results/
+runs/

@@ -44,6 +44,8 @@ def route_particles(
     transposition_table: Dict[int, SearchNode],
     eval_queue: List[SearchNode],
     tau: float = 1.0,
+    *,
+    edge_counts: Optional[Dict[Tuple[int, int], int]] = None,
 ):
     """
     Phase 1: Route V particles down the search DAG via probabilistic sampling.
@@ -59,58 +61,29 @@ def route_particles(
         eval_queue: Accumulates newly expanded nodes needing NN evaluation.
         tau: Temperature (used if needed; primary routing uses prior).
     """
-    if V <= 0:
-        return
+    if V <= 0 or node.is_terminal:
+        return 0
 
-    vol = 0
-
-    # ── Terminal: no children to route to ────────────────────────────────
-    if node.is_terminal:
-        node.visits += V
-        return V
-
-    # ── Uninstantiated: queue for neural network evaluation ──────────────
-    #only for root
     if not node.is_instantiated:
-        # Don't add duplicates to the eval queue
-        # The node will be evaluated when the batch runs
         if node not in eval_queue:
             eval_queue.append(node)
-        return
+        return 0
 
-    # ── Build probability distribution for routing ───────────────────────
-    explored = node.explored_actions
+    # Known terminals remain available for backups and play, but require no search.
+    explored = [a for a in node.explored_actions if not node.children[a].is_terminal]
     unexplored = node.unexplored_actions
-
     if not explored and not unexplored:
-        # No legal moves (shouldn't happen in Hex, but defensive)
-        return
+        return 0
 
-    # Bucket aggregation: sum of priors over unexplored actions
     prior = node.prior
     if prior is None:
-        return
+        return 0
 
-    P_bucket = sum(prior[a] for a in unexplored) if unexplored else 0.0
-
-    # Build distribution D = {prior[a] for a in explored} ∪ {P_bucket}
-    # Order: explored actions first, then bucket
-    dist_actions = explored.copy()
     dist_probs = [prior[a] for a in explored]
-
-    # child_values = [-node.children[a].v for a in explored]
-    # dist_probs = softmax(np.array(child_values, dtype=np.float64) / max(tau, 1e-8)) * sum(prior[a] for a in explored)
-
-    # dist_probs = dist_probs.tolist()
-    dist_probs.append(P_bucket)
-
-    # if P_bucket > 0:
-    #     dist_probs.append(P_bucket)
-    # elif not explored:
-    #     # All actions explored, no bucket needed, but we should have explored
-    #     return
-
+    if unexplored:
+        dist_probs.append(sum(prior[a] for a in unexplored))
     dist_probs = np.array(dist_probs, dtype=np.float64)
+    vol = 0
 
     # Normalize to sum to 1.0
     total = dist_probs.sum()
@@ -130,18 +103,21 @@ def route_particles(
 
     # Split assignments into explored children and bucket
     V_explored = {}
-    for i, action in enumerate(dist_actions):
+    for i, action in enumerate(explored):
         if assignments[i] > 0:
             V_explored[action] = int(assignments[i])
 
-    V_bucket = int(assignments[-1])
+    V_bucket = int(assignments[-1]) if unexplored else 0
 
     # ── Route particles to explored children ─────────────────────────────
     for action, v_count in V_explored.items():
         if v_count > 0 and action in node.children:
+            if edge_counts is not None:
+                key = (node.state.hash(), action)
+                edge_counts[key] = edge_counts.get(key, 0) + v_count
             vol += route_particles(
                 node.children[action], v_count,
-                transposition_table, eval_queue, tau
+                transposition_table, eval_queue, tau, edge_counts=edge_counts
             )
 
     # ── Expand from unexplored bucket ────────────────────────────────────
@@ -155,6 +131,9 @@ def route_particles(
         vol += len(to_expand)
 
         for action in to_expand:
+            if edge_counts is not None:
+                key = (node.state.hash(), action)
+                edge_counts[key] = edge_counts.get(key, 0) + 1
             expand_and_queue(node, action, transposition_table, eval_queue)
 
     node.visits += vol
@@ -209,10 +188,21 @@ def expand_and_queue(
 
 # ── Phase 2: Search Value Backpropagation ────────────────────────────────────
 
+def search_action_weights(child_values: np.ndarray, tau: float, binary_hex_targets: bool) -> np.ndarray:
+    # In no-draw Hex, the probability that a move alone wins is its win
+    # probability times every other move's loss probability. Normalizing
+    # cancels the common product of loss probabilities and leaves win odds.
+    # Under p(win) = (1 + tanh(logit)) / 2, log odds are 2 * logit.
+    scale = 2.0 if binary_hex_targets else 1.0
+    return softmax(-scale * child_values / max(tau, 1e-8))
+
+
 def backpropagate_search(
     node: SearchNode,
     tau: float = 1.0,
     visited: Optional[Set[int]] = None,
+    *,
+    binary_hex_targets: bool = False,
 ):
     """
     Phase 2: Bottom-up backpropagation of search values.
@@ -243,7 +233,7 @@ def backpropagate_search(
 
     for action in node.explored_actions:
         child = node.children[action]
-        backpropagate_search(child, tau, visited)
+        backpropagate_search(child, tau, visited, binary_hex_targets=binary_hex_targets)
 
     explored = node.explored_actions
     if not explored:
@@ -261,8 +251,7 @@ def backpropagate_search(
     # ── Derive softmax weights W over explored children ──────────────────
     # W = Softmax(-v(s') / τ) — negated because opponent's value is our loss
     child_values = np.array([node.children[a].v for a in explored], dtype=np.float64)
-    weight_logits = -child_values / max(tau, 1e-8)
-    W = softmax(weight_logits)
+    W = search_action_weights(child_values, tau, binary_hex_targets)
 
     # ── Update prior for explored actions ────────────────────────────────
     for i, action in enumerate(explored):
@@ -271,12 +260,17 @@ def backpropagate_search(
     # ── Compute bounded expectation E[v] ─────────────────────────────────
     # E[v] = Σ π(s'|s) · (-tanh(v(s'))) + P_unexp · tanh(v_net(s))
     E_v = 0.0
+    E_target = 0.0
     for i, action in enumerate(explored):
         pi_sa = W[i] * P_exp
-        E_v += pi_sa * (-math.tanh(node.children[action].v))
+        child = node.children[action]
+        E_v -= pi_sa * math.tanh(child.v)
+        E_target -= pi_sa * math.tanh(child.v_target)
 
     # Unexplored mass uses the network's original value estimate
     E_v += P_unexp * math.tanh(node.v_net)
+    E_target += P_unexp * math.tanh(node.z_net)
+    node.v_target = safe_arctanh(E_target)
 
     # ── Invert to logit space ────────────────────────────────────────────
     node.v = safe_arctanh(E_v)
@@ -293,6 +287,9 @@ def execute_simulation_batch(
     tau: float = 1.0,
     terminal_logit: float = 10.0,
     device: str = "cpu",
+    *,
+    binary_hex_targets: bool = False,
+    edge_counts: Optional[Dict[Tuple[int, int], int]] = None,
 ):
     """
     Section S3: Execute a single simulation batch.
@@ -315,12 +312,12 @@ def execute_simulation_batch(
     eval_queue: List[SearchNode] = []
 
     # 1. Top-down routing
-    route_particles(root, V, transposition_table, eval_queue, tau)
+    route_particles(root, V, transposition_table, eval_queue, tau, edge_counts=edge_counts)
 
     if not eval_queue:
-        # All particles went to already-instantiated nodes
-        # Still need to backpropagate
-        backpropagate_search(root, tau)
+        # All particles went to already-instantiated nodes, or no branch needed expansion
+        # Still update the backed-up search values
+        backpropagate_search(root, tau, binary_hex_targets=binary_hex_targets)
         return
 
     # 2. Separate terminal and active nodes
@@ -339,6 +336,8 @@ def execute_simulation_batch(
             node.v = logit
             node.z = logit
             node.v_net = logit
+            node.z_net = logit
+            node.v_target = logit
             node.is_instantiated = True
             node.on_terminal_path = True
             node.visits = 1
@@ -366,7 +365,9 @@ def execute_simulation_batch(
         # 4. Scatter outputs to nodes
         for i, node in enumerate(active_nodes):
             node.v = float(value_logits[i])
-            node.z = float(outcome_logits[i])
+            node.z_net = float(outcome_logits[i])
+            node.z = node.z_net
+            node.v_target = node.z_net
             node.v_net = float(value_logits[i])
 
             # Compute prior: softmax over LEGAL action logits only
@@ -398,7 +399,7 @@ def execute_simulation_batch(
 
 
     # 5. Bottom-up backpropagation
-    backpropagate_search(root, tau)
+    backpropagate_search(root, tau, binary_hex_targets=binary_hex_targets)
 
 
 def _propagate_terminal_flag(node: SearchNode):

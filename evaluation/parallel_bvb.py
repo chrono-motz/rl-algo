@@ -37,6 +37,7 @@ class ParallelBotVsBot:
                 "--model2", str(Path(self.args.model2).resolve()),
                 "--particles", str(self.config.num_particles),
                 "--batches", str(self.config.num_batches),
+                *(["--binary-hex-targets"] if self.config.binary_hex_targets else []),
                 "--device", "cuda", "--gpu-id", str(self.gpu_id),
                 "--opening-action", str(s["opening_action"]),
                 "--game-num", str(s["game_num"]),

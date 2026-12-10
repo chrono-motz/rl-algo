@@ -21,7 +21,9 @@ class SearchNode:
         state:            The HexState at this node.
         v:                Search-updated value logit (for guiding search).
         z:                Search-updated outcome target logit (for training).
-        v_net:            Raw network value logit (preserved for backprop formula).
+        v_net:            Raw network value logit.
+        z_net:            Raw network outcome logit.
+        v_target:         Value training logit backed up from outcome predictions.
         prior:            Full prior π(a|s) from softmax(p_net), shape (action_size,).
         children:         Dict mapping action → child SearchNode (explored actions).
         parents:          List of parent SearchNodes (DAG support).
@@ -33,7 +35,7 @@ class SearchNode:
     """
 
     __slots__ = [
-        'state', 'v', 'z', 'v_net', 'prior', 'children', 'parents',
+        'state', 'v', 'z', 'v_net', 'z_net', 'v_target', 'prior', 'children', 'parents',
         'visits', 'is_instantiated', 'on_terminal_path', 'is_terminal',
         'terminal_outcome', '_legal_actions', '_legal_mask',
     ]
@@ -43,6 +45,8 @@ class SearchNode:
         self.v: float = 0.0
         self.z: float = 0.0
         self.v_net: float = 0.0
+        self.z_net: float = 0.0
+        self.v_target: float = 0.0
         self.prior: Optional[np.ndarray] = None  # Set after NN eval
 
         self.children: Dict[int, 'SearchNode'] = {}

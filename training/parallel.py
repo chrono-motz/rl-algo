@@ -63,7 +63,7 @@ class ParallelTrainingLoop:
     parallelized inside one PBS GPU allocation.
 
     Required final configuration:
-        games_per_cycle == num_workers == 16
+        games_per_cycle == num_workers
 
     Each worker:
         - is one independent Python process
@@ -202,6 +202,8 @@ class ParallelTrainingLoop:
             str(self.config.num_channels),
             "--res-blocks",
             str(self.config.num_res_blocks),
+            "--head-channels",
+            str(self.config.head_channels),
             "--seed",
             str(seed),
             "--gpu-id",
@@ -210,6 +212,9 @@ class ParallelTrainingLoop:
             str(worker_id),
             "--cycle",
             str(cycle),
+            *(["--outcome-value-bootstrap"] if self.config.outcome_value_bootstrap else []),
+            *(["--explored-policy-targets"] if self.config.explored_policy_targets else []),
+            *(["--binary-hex-targets"] if self.config.binary_hex_targets else []),
         ]
 
     def _run_parallel_self_play(self, cycle: int) -> List[TrainingSample]:

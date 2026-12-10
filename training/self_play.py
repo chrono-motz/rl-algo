@@ -9,12 +9,12 @@ Implements:
 import math
 import numpy as np
 import torch
-from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from hex.game import HexState, HexGame
 from probzero.node import SearchNode
 from probzero.search import (
-    execute_simulation_batch, softmax, safe_arctanh
+    execute_simulation_batch, safe_arctanh, search_action_weights
 )
 from config import Config
 
@@ -25,11 +25,12 @@ class TrainingSample(NamedTuple):
     """Single training sample extracted from the search tree."""
     state_encoding: np.ndarray    # (2, N, N) board encoding
     search_policy: np.ndarray     # (N*N,) search policy distribution
-    value_logit: float            # v(s) search-updated value logit
+    value_logit: float            # Value training target in the search logit representation
     outcome_logit: float          # z(s) search-updated outcome logit
     weight: float                 # Visit count (sample weight)
     legal_mask: np.ndarray        # (N*N,) binary mask of legal actions
     on_terminal_path: bool        # Whether node is on a terminal path
+    policy_mask: Optional[np.ndarray] = None  # Defaults to all legal moves
 
 
 # ── Phase 3: Ground-Truth Outcome Targets ────────────────────────────────────
@@ -38,6 +39,8 @@ def compute_target_outcomes(
     node: SearchNode,
     tau: float = 1.0,
     visited: Optional[Set[int]] = None,
+    *,
+    binary_hex_targets: bool = False,
 ):
     """
     Phase 3: Propagate ground-truth outcome targets (z) up terminal paths.
@@ -68,34 +71,29 @@ def compute_target_outcomes(
     if not node.is_instantiated:
         return
 
-    # Recurse into children on terminal paths (bottom-up)
-    # for action, child in node.children.items():
-    #     if child.on_terminal_path:
-    #         compute_target_outcomes(child, tau, visited)
-
-    for action in node.explored_actions:
-        child = node.children[action]
-        if child.on_terminal_path:
-            compute_target_outcomes(child, tau, visited)
-
     explored = node.explored_actions
-    if not explored:
-        return
+    for action in explored:
+        child = node.children[action]
+        if binary_hex_targets or child.on_terminal_path:
+            compute_target_outcomes(
+                child, tau, visited, binary_hex_targets=binary_hex_targets,
+            )
 
-    # Only compute z from explored children that are on terminal paths
     terminal_children = [a for a in explored if node.children[a].on_terminal_path]
+    if binary_hex_targets:
+        # A transposition can acquire another parent after the terminal flag
+        # was first propagated. Recompute reachability through explored edges.
+        node.on_terminal_path = bool(terminal_children)
 
     if not terminal_children:
         # No terminal-path children — z stays at network value
         return
 
     # ── Derive weights using heuristic search values v ───────────────────
-    # Use ALL explored children for weighting (same as backprop)
     child_values = np.array(
         [node.children[a].v for a in terminal_children], dtype=np.float64
     )
-    weight_logits = -child_values / max(tau, 1e-8)
-    W = softmax(weight_logits)
+    W = search_action_weights(child_values, tau, binary_hex_targets)
 
     # ── Compute ground-truth expectation E[z] ────────────────────────────
     # E[z] = Σ W_s' · (-tanh(z(s'))) over explored children
@@ -112,6 +110,8 @@ def compute_target_outcomes(
 def self_play_trajectory(
     model: torch.nn.Module,
     config: Config,
+    *,
+    observe_game: Optional[Callable] = None,
 ) -> List[TrainingSample]:
     """
     Phase 4: Execute a complete self-play game and extract the full-tree dataset.
@@ -143,18 +143,23 @@ def self_play_trajectory(
 
     # ── Play the game ────────────────────────────────────────────────────
     move_count = 0
+    played = []
+    edge_counts = {} if observe_game is not None else None
 
     execute_simulation_batch(
-                    root=root,
-                    V=1,
-                    model=model,
-                    transposition_table=transposition_table,
-                    tau=config.temperature,
-                    terminal_logit=config.terminal_logit,
-                    device=device,
-                )
+        root=root,
+        V=1,
+        model=model,
+        transposition_table=transposition_table,
+        tau=config.temperature,
+        terminal_logit=config.terminal_logit,
+        device=device,
+        binary_hex_targets=config.binary_hex_targets,
+    )
 
     while not state.is_terminal():
+        if observe_game is not None:
+            played.append(root.state.hash())
         # Execute B batches of probabilistic search
         for b in range(config.num_batches):
             execute_simulation_batch(
@@ -165,6 +170,8 @@ def self_play_trajectory(
                 tau=config.temperature,
                 terminal_logit=config.terminal_logit,
                 device=device,
+                binary_hex_targets=config.binary_hex_targets,
+                edge_counts=edge_counts,
             )
 
         # Sample action from the updated search policy
@@ -209,15 +216,18 @@ def self_play_trajectory(
             raise RuntimeError(f"Chosen action {action} not found in root children. ")
 
     # ── Post-game: Compute ground-truth outcomes along terminal paths ────
-    compute_target_outcomes(original_root, config.temperature)
+    compute_target_outcomes(
+        original_root, config.temperature, binary_hex_targets=config.binary_hex_targets,
+    )
 
     # ── Extract full-tree dataset ────────────────────────────────────────
     dataset: List[TrainingSample] = []
     visited_extraction: Set[int] = set()
 
-    _extract_samples(
-        original_root, config, dataset, visited_extraction
-    )
+    sample_keys = [] if observe_game is not None else None
+    _extract_samples(original_root, config, dataset, visited_extraction, sample_keys)
+    if observe_game is not None:
+        observe_game(transposition_table, played, edge_counts, sample_keys, dataset)
 
     return dataset
 
@@ -227,6 +237,7 @@ def _extract_samples(
     config: Config,
     dataset: List[TrainingSample],
     visited: Set[int],
+    sample_keys: Optional[List[int]] = None,
 ):
     """
     Recursively extract training samples from all instantiated nodes.
@@ -240,24 +251,38 @@ def _extract_samples(
 
     # Recurse into children first
     for action, child in node.children.items():
-        _extract_samples(child, config, dataset, visited)
+        _extract_samples(child, config, dataset, visited, sample_keys)
 
     # Only extract from instantiated, non-terminal, sufficiently-explored nodes
     if (node.is_instantiated
             and not node.is_terminal
             and node.visits >= config.min_visit_threshold):
+        policy_mask = None
+        if config.explored_policy_targets:
+            explored = node.explored_actions
+            if not explored:
+                return
+            policy_mask = np.zeros_like(node.legal_mask)
+            policy_mask[explored] = 1.0
 
         state_enc = node.state.encode()
         search_policy = node.get_search_policy()
+        if policy_mask is not None:
+            # As in the C++ trainer, explored mass scales this sample's
+            # policy loss. Conditioning the target would erase that signal.
+            search_policy *= policy_mask
         legal_mask = node.legal_mask
 
         sample = TrainingSample(
             state_encoding=state_enc,
             search_policy=search_policy,
-            value_logit=node.v,
+            value_logit=node.v_target if config.outcome_value_bootstrap else node.v,
             outcome_logit=node.z,
             weight=float(node.visits),
             legal_mask=legal_mask,
             on_terminal_path=node.on_terminal_path,
+            policy_mask=policy_mask,
         )
         dataset.append(sample)
+        if sample_keys is not None:
+            sample_keys.append(node.state.hash())

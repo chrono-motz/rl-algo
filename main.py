@@ -1,18 +1,14 @@
 """
 ProbZero for Hex — Entry Point.
 
-Usage:
-    python main.py train      --board-size 5
-    python main.py train      --board-size 7 --cycles 100 --particles 128
-    python main.py play       --board-size 5 --model checkpoints/model_cycle_50.pt
-    python main.py play       --board-size 5 --model checkpoint.pt --show-thinking
-    python main.py bot-vs-bot --board-size 5 --model checkpoint.pt --num-games 20
+Run python main.py --help for training, interactive play, and paired evaluation.
 """
 
 import argparse
 import math
 import sys
 import os
+import platform
 import json
 import time
 from pathlib import Path
@@ -54,7 +50,7 @@ def run_ai_search(state: HexState, model, config: Config, device: str):
     Run ProbZero search on a given state and return the root node + search policy.
 
     Returns:
-        (root, policy, action): SearchNode root, full policy array, chosen action index.
+        (root, policy): evaluated root and search policy over all actions.
     """
     transposition_table = {}
     root = SearchNode(state)
@@ -69,6 +65,7 @@ def run_ai_search(state: HexState, model, config: Config, device: str):
             tau=config.temperature,
             terminal_logit=config.terminal_logit,
             device=device,
+            binary_hex_targets=config.binary_hex_targets,
         )
 
     policy = root.get_search_policy()
@@ -157,6 +154,8 @@ def parse_args():
                               help="Network channels (default: 64)")
     train_parser.add_argument("--res-blocks", type=int, default=4,
                               help="Residual blocks (default: 4)")
+    train_parser.add_argument("--head-channels", type=int, default=Config.head_channels,
+                              help="Channels in each prediction head (default: 32)")
     train_parser.add_argument("--device", type=str, default="auto",
                               help="Device: auto/cuda/cpu (default: auto)")
     train_parser.add_argument("--checkpoint-dir", type=str, default="checkpoints",
@@ -167,6 +166,8 @@ def parse_args():
                               help="Replay buffer capacity (default: 100000)")
     train_parser.add_argument("--batch-size", type=int, default=256,
                               help="Training minibatch size (default: 256)")
+    train_parser.add_argument("--balance-batch-weights", action="store_true",
+                              help="Balance total visit weight across training minibatches")
 
     train_parser.add_argument("--multi-worker", action="store_true",
                               help="Run parallel self-play workers in one PBS GPU job")
@@ -204,6 +205,7 @@ def parse_args():
     worker_parser.add_argument("--device", type=str, default="cuda")
     worker_parser.add_argument("--channels", type=int, default=64)
     worker_parser.add_argument("--res-blocks", type=int, default=4)
+    worker_parser.add_argument("--head-channels", type=int, default=Config.head_channels)
     worker_parser.add_argument("--seed", type=int, default=12345)
     worker_parser.add_argument("--gpu-id", type=int, default=0)
     worker_parser.add_argument("--worker-id", type=int, default=0)
@@ -267,6 +269,17 @@ def parse_args():
     bvb_worker_parser.add_argument("--model-o", type=int, choices=[1,2], required=True)
     bvb_worker_parser.add_argument("--output", type=str, required=True)
 
+    for training_parser in (train_parser, worker_parser):
+        training_parser.add_argument("--outcome-value-bootstrap", action="store_true",
+                                     help="Train the value head on backups seeded by outcome predictions")
+        training_parser.add_argument("--explored-policy-targets", action="store_true",
+                                     help="Supervise policy only on explored moves at nodes with explored children")
+    train_parser.add_argument("--normalize-outcome-weights", action="store_true",
+                              help="Normalize outcome loss by the weight of terminal-path samples")
+    for search_parser in (train_parser, worker_parser, play_parser, bvb_parser, bvb_worker_parser):
+        search_parser.add_argument("--binary-hex-targets", action="store_true",
+                                   help="Use binary unique-winner search weights and consistent training logits")
+
     return parser.parse_args()
 
 
@@ -275,6 +288,10 @@ def build_config(args) -> Config:
     config = Config()
     config.board_size = args.board_size
     config.device = args.device
+    config.binary_hex_targets = args.binary_hex_targets
+    if args.command in ("train", "self-play-worker"):
+        config.outcome_value_bootstrap = args.outcome_value_bootstrap
+        config.explored_policy_targets = args.explored_policy_targets
 
     if args.command == "train":
         config.num_cycles = args.cycles
@@ -284,10 +301,13 @@ def build_config(args) -> Config:
         config.learning_rate = args.lr
         config.num_channels = args.channels
         config.num_res_blocks = args.res_blocks
+        config.head_channels = args.head_channels
         config.checkpoint_dir = args.checkpoint_dir
         config.use_replay_buffer = not args.no_buffer
         config.replay_buffer_size = args.buffer_size
         config.batch_size = args.batch_size
+        config.balance_batch_weights = args.balance_batch_weights
+        config.normalize_outcome_weights = args.normalize_outcome_weights
 
         # New orchestration settings.
         config.num_workers = args.workers
@@ -310,6 +330,7 @@ def build_config(args) -> Config:
         config.num_batches = args.batches
         config.num_channels = args.channels
         config.num_res_blocks = args.res_blocks
+        config.head_channels = args.head_channels
         config.gpu_id = args.gpu_id
         config.seed = args.seed
 
@@ -327,6 +348,9 @@ def cmd_train(args):
 
     if config.store_cycle_data and args.no_store_cycle_data:
         raise ValueError("Use either --store-cycle-data or --no-store-cycle-data, not both.")
+
+    np.random.seed(config.seed)
+    torch.manual_seed(config.seed)
 
     # Explicit --single-node is just a readable alias for the original behavior.
     use_multi = args.multi_worker
@@ -363,7 +387,7 @@ def cmd_self_play_worker(args):
 
     print(
         f"[worker {args.worker_id} | cycle {args.cycle}] "
-        f"host={os.uname().nodename} device={device}"
+        f"host={platform.node()} device={device}"
     )
 
     samples = self_play_trajectory(model, config)

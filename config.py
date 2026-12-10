@@ -56,6 +56,13 @@ class Config:
     # ── Reproducibility ─────────────────────────────────────────────────
     seed: int = 12345
 
+    # Match total visit weight across full training batches when enabled.
+    balance_batch_weights: bool = False
+    outcome_value_bootstrap: bool = False
+    normalize_outcome_weights: bool = False
+    explored_policy_targets: bool = False
+    binary_hex_targets: bool = False
+
     @property
     def action_size(self) -> int:
         return self.board_size * self.board_size
