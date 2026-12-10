@@ -1,0 +1,347 @@
+name: Hex ProbZero batch weights
+on:
+  push:
+    branches: [codex/hex-cpu-benchmark]
+    paths: [.github/workflows/hex-batch-weights.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements_aqua.txt
+      - name: Prepare the sampler, observer, and arena
+        run: |
+          git apply --whitespace=nowarn --include=benchmark_az_model.py probzero-openspiel-benchmark.patch
+          git apply --whitespace=nowarn --include=benchmark_az_model.py probzero-matched-work.patch
+          git apply --whitespace=nowarn --include=training/trainer.py probzero-original-cycles.patch
+          git apply <<'BATCH_PATCH'
+          diff --git a/config.py b/config.py
+          index 9ab08b6..a4fdf20 100644
+          --- a/config.py
+          +++ b/config.py
+          @@ -56,6 +56,9 @@ class Config:
+               # ── Reproducibility ─────────────────────────────────────────────────
+               seed: int = 12345
+
+          +    # Match total visit weight across full training batches when enabled.
+          +    balance_batch_weights: bool = False
+          +
+               @property
+               def action_size(self) -> int:
+                   return self.board_size * self.board_size
+          diff --git a/main.py b/main.py
+          index 67a9f38..b7370ce 100644
+          --- a/main.py
+          +++ b/main.py
+          @@ -167,6 +167,8 @@ def parse_args():
+                                         help="Replay buffer capacity (default: 100000)")
+               train_parser.add_argument("--batch-size", type=int, default=256,
+                                         help="Training minibatch size (default: 256)")
+          +    train_parser.add_argument("--balance-batch-weights", action="store_true",
+          +                              help="Balance total visit weight across training minibatches")
+
+               train_parser.add_argument("--multi-worker", action="store_true",
+                                         help="Run parallel self-play workers in one PBS GPU job")
+          @@ -288,6 +290,7 @@ def build_config(args) -> Config:
+                   config.use_replay_buffer = not args.no_buffer
+                   config.replay_buffer_size = args.buffer_size
+                   config.batch_size = args.batch_size
+          +        config.balance_batch_weights = args.balance_batch_weights
+
+                   # New orchestration settings.
+                   config.num_workers = args.workers
+          diff --git a/training/trainer.py b/training/trainer.py
+          index 086b4b8..9afad54 100644
+          --- a/training/trainer.py
+          +++ b/training/trainer.py
+          @@ -16,9 +16,11 @@ import torch.nn.functional as F
+           from torch.utils.data import Dataset, DataLoader
+           from typing import List, Optional, Tuple
+           from collections import deque
+          +from random import Random
+
+           from config import Config
+           from network.model import ProbZeroNet
+          +from training.batch_sampler import WeightBalancedBatchSampler
+           from training.self_play import TrainingSample, self_play_trajectory
+
+
+          @@ -86,13 +88,22 @@ def train_network(
+               if len(replay_buffer) == 0:
+                   return {"policy_loss": 0, "value_loss": 0, "outcome_loss": 0, "total_loss": 0}
+
+          -    dataloader = DataLoader(
+          -        replay_buffer,
+          -        batch_size=config.batch_size,
+          -        shuffle=True,
+          -        drop_last=False,
+          -        num_workers=0,
+          -    )
+          +    if config.balance_batch_weights:
+          +        seed = torch.randint(0, 2**32, ()).item()
+          +        batch_sampler = WeightBalancedBatchSampler(
+          +            (sample.weight for sample in replay_buffer.buffer),
+          +            config.batch_size,
+          +            Random(seed),
+          +        )
+          +        dataloader = DataLoader(replay_buffer, batch_sampler=batch_sampler, num_workers=0)
+          +    else:
+          +        dataloader = DataLoader(
+          +            replay_buffer,
+          +            batch_size=config.batch_size,
+          +            shuffle=True,
+          +            drop_last=False,
+          +            num_workers=0,
+          +        )
+
+               total_policy_loss = 0.0
+               total_value_loss = 0.0
+          diff --git a/training/batch_sampler.py b/training/batch_sampler.py
+          new file mode 100644
+          index 0000000..e80caec
+          --- /dev/null
+          +++ b/training/batch_sampler.py
+          @@ -0,0 +1,51 @@
+          +"""Group replay positions into batches with similar total visit weight."""
+          +
+          +from collections.abc import Iterable, Iterator
+          +from heapq import heappop, heappush
+          +from math import isfinite
+          +from random import Random
+          +
+          +
+          +class WeightBalancedBatchSampler:
+          +    """Place each position into the lightest batch with an open slot.
+          +
+          +    Every epoch visits each position exactly once. A short final batch is
+          +    sampled uniformly before balancing the full batches.
+          +    """
+          +
+          +    def __init__(self, weights: Iterable[float], batch_size: int, rng: Random):
+          +        if batch_size < 1:
+          +            raise ValueError("batch_size must be positive")
+          +        self.weights = tuple(weights)
+          +        if any(not isfinite(weight) or weight < 0 for weight in self.weights):
+          +            raise ValueError("sample weights must be finite and nonnegative")
+          +        self.batch_size = batch_size
+          +        self.rng = rng
+          +        self.full_batches, self.remainder = divmod(len(self.weights), batch_size)
+          +
+          +    def __len__(self) -> int:
+          +        return self.full_batches + bool(self.remainder)
+          +
+          +    def __iter__(self) -> Iterator[list[int]]:
+          +        positions = list(range(len(self.weights)))
+          +        self.rng.shuffle(positions)
+          +        partial = []
+          +        if self.remainder:
+          +            partial = positions[-self.remainder:]
+          +            del positions[-self.remainder:]
+          +        positions.sort(key=self.weights.__getitem__, reverse=True)
+          +
+          +        batches = [[] for _ in range(self.full_batches)]
+          +        available = [(0.0, index) for index in range(self.full_batches)]
+          +
+          +        for position in positions:
+          +            total, index = heappop(available)
+          +            batch = batches[index]
+          +            batch.append(position)
+          +            if len(batch) < self.batch_size:
+          +                heappush(available, (total + self.weights[position], index))
+          +
+          +        self.rng.shuffle(batches)
+          +        yield from batches
+          +        if partial:
+          +            yield partial
+          BATCH_PATCH
+          git diff --exit-code -- probzero hex network training/self_play.py
+          cat > benchmark_batch_weights.py <<'BENCHMARK'
+          """Compare full-tree ProbZero with shuffled and visit-weight-balanced batches."""
+
+          import argparse
+          import json
+          import random
+          from pathlib import Path
+
+          import numpy as np
+          import pyspiel
+          import torch
+          from open_spiel.python.algorithms import mcts
+          from open_spiel.python.algorithms.alpha_zero.evaluator import AlphaZeroEvaluator
+
+          from benchmark_az_model import SharedAlphaZeroModel
+          from config import Config
+          from network.model import ProbZeroNet
+          from training.trainer import SynchronousTrainingLoop
+
+
+          class ProbZeroPredictor(SharedAlphaZeroModel):
+              def inference(self, observation, legals_mask):
+                  value, policy = super().inference(observation, legals_mask)
+                  stones = np.asarray(observation).reshape(3, 4, 4)[:2]
+                  return (-value if int(stones.sum()) % 2 else value), policy
+
+
+          def train(root, emit, *, balance, cycles, games, checkpoint_every):
+              arm = "balanced" if balance else "shuffled"
+              seed = 12345
+              random.seed(seed)
+              np.random.seed(seed)
+              torch.manual_seed(seed)
+              config = Config(
+                  board_size=4, num_channels=64, num_res_blocks=4, head_channels=16,
+                  num_particles=16, num_batches=10, device="cpu", seed=seed,
+                  num_cycles=cycles, games_per_cycle=games, checkpoint_every=checkpoint_every,
+                  batch_size=256, use_replay_buffer=False, balance_batch_weights=balance,
+                  checkpoint_dir=str(root / arm),
+              )
+              emit({"event": "configuration", "arm": arm, **vars(config)})
+              loop = SynchronousTrainingLoop(config)
+              positions = previous_positions = steps = previous_steps = 0
+              checkpoints = []
+
+              def count_positions(model, inputs):
+                  nonlocal positions
+                  if not model.training:
+                      positions += inputs[0].shape[0]
+
+              def count_updates(_optimizer, _args, _kwargs):
+                  nonlocal steps
+                  steps += 1
+
+              def after_cycle(cycle, samples):
+                  nonlocal previous_positions, previous_steps
+                  nodes = positions - previous_positions
+                  updates = steps - previous_steps
+                  expected_updates = config.epochs_per_cycle * ((samples + config.batch_size - 1) // config.batch_size)
+                  if not nodes or not samples or updates != expected_updates:
+                      raise RuntimeError(f"Unexpected data or optimizer count for {arm}, cycle {cycle}")
+                  emit({"event": "cycle", "arm": arm, "cycle": cycle, "samples": samples,
+                        "positions": nodes, "cumulative_positions": positions, "updates": updates,
+                        "cumulative_updates": steps, **loop.loss_history[-1]})
+                  if cycle % checkpoint_every == 0 or cycle == cycles:
+                      checkpoints.append((cycle, positions))
+                  previous_positions, previous_steps = positions, steps
+
+              with loop.model.register_forward_pre_hook(count_positions):
+                  with loop.optimizer.register_step_post_hook(count_updates):
+                      loop.run(on_cycle_end=after_cycle)
+              return config, checkpoints
+
+
+          def predict_from_checkpoint(root, config, cycle):
+              checkpoint = torch.load(root / f"model_cycle_{cycle}.pt", map_location="cpu", weights_only=False)
+              model = ProbZeroNet(config.board_size, config.num_channels, config.num_res_blocks, config.head_channels)
+              model.load_state_dict(checkpoint["model_state_dict"])
+              return ProbZeroPredictor(model, config.learning_rate, config.weight_decay)
+
+
+          def evaluate(game, predictors, simulations):
+              wins = 0
+              games = 0
+              for opening in game.new_initial_state().legal_actions():
+                  for balanced_side in (0, 1):
+                      state = game.new_initial_state()
+                      state.apply_action(opening)
+                      bots = [mcts.MCTSBot(
+                          game, 1.41, simulations, AlphaZeroEvaluator(game, predictor), solve=False,
+                          random_state=np.random.RandomState(12746 + opening),
+                          child_selection_fn=mcts.SearchNode.puct_value, dont_return_chance_node=True,
+                      ) for predictor in predictors]
+                      while not state.is_terminal():
+                          bot = bots[int(state.current_player() != balanced_side)]
+                          state.apply_action(bot.mcts_search(state).best_child().action)
+                      wins += int(state.returns()[balanced_side] == 1)
+                      games += 1
+              return wins, games
+
+
+          def run(output, smoke, emit):
+              torch.set_num_threads(1)
+              torch.set_num_interop_threads(1)
+              cycles, games, every, simulations = (2, 2, 1, 4) if smoke else (100, 20, 5, 80)
+              game = pyspiel.load_game("hex", {"board_size": 4, "swap": False, "plain_obs_tensor": True})
+              shuffled_config, shuffled = train(output, emit, balance=False, cycles=cycles, games=games, checkpoint_every=every)
+              balanced_config, balanced = train(output, emit, balance=True, cycles=cycles, games=games, checkpoint_every=every)
+              if smoke and shuffled[0] != balanced[0]:
+                  raise RuntimeError("The two arms generated different data before their first optimizer update")
+
+              scores = {}
+              for balanced_cycle, balanced_positions in balanced:
+                  equal_cycle = next(pair for pair in shuffled if pair[0] == balanced_cycle)
+                  near_budget = min(shuffled, key=lambda pair: abs(pair[1] - balanced_positions))
+                  for pairing, (shuffled_cycle, shuffled_positions) in (
+                      ("same cycle", equal_cycle), ("nearest recorded node budget", near_budget),
+                  ):
+                      key = (balanced_cycle, shuffled_cycle)
+                      if key not in scores:
+                          predictors = [
+                              predict_from_checkpoint(output / "balanced", balanced_config, balanced_cycle),
+                              predict_from_checkpoint(output / "shuffled", shuffled_config, shuffled_cycle),
+                          ]
+                          scores[key] = evaluate(game, predictors, simulations)
+                      wins, games = scores[key]
+                      emit({"event": "arena", "pairing": pairing, "balanced_cycle": balanced_cycle,
+                            "shuffled_cycle": shuffled_cycle, "balanced_positions": balanced_positions,
+                            "shuffled_positions": shuffled_positions, "balanced_wins": wins, "games": games,
+                            "simulations": simulations})
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--output", type=Path, required=True)
+              parser.add_argument("--smoke", action="store_true")
+              args = parser.parse_args()
+              args.output.mkdir(parents=True, exist_ok=False)
+              with (args.output / "results.jsonl").open("x", encoding="utf-8", buffering=1) as output:
+                  def emit(record):
+                      line = json.dumps(record, allow_nan=False)
+                      output.write(line + "\n")
+                      print(line, flush=True)
+
+                  run(args.output, args.smoke, emit)
+
+
+          if __name__ == "__main__":
+              main()
+          BENCHMARK
+      - name: Smoke-test both trainers and the arena
+        run: python -u benchmark_batch_weights.py --smoke --output smoke-batch-weights
+      - name: Train both arms and compare checkpoints
+        run: python -u benchmark_batch_weights.py --output batch-weights
+      - name: Summarize completed arenas
+        if: always()
+        run: |
+          if [[ -f batch-weights/results.jsonl ]]; then
+            {
+              echo '| Pairing | Balanced cycle | Shuffled cycle | Balanced network positions | Shuffled network positions | Balanced wins | Games |'
+              echo '|---|---:|---:|---:|---:|---:|---:|'
+              jq -r 'select(.event == "arena") | [.pairing, .balanced_cycle, .shuffled_cycle, .balanced_positions, .shuffled_positions, .balanced_wins, .games] | "| " + (map(tostring) | join(" | ")) + " |"' batch-weights/results.jsonl
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex-probzero-batch-weights
+          path: |
+            batch-weights/**/*.jsonl
+            batch-weights/**/*.pt
+            smoke-batch-weights/results.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
