@@ -1,0 +1,170 @@
+name: Hex batch weights versus AlphaZero
+on:
+  push:
+    branches: [codex/hex-cpu-benchmark]
+    paths: [.github/workflows/hex-batch-weights-vs-alpha.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      JAX_PLATFORMS: cpu
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex-original-cycles
+          path: original
+          run-id: 48385224434
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex-probzero-batch-weights
+          path: batching
+          run-id: 48506090183
+          github-token: ${{ github.token }}
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements_aqua.txt
+      - name: Compare both saved ProbZero models with the same AlphaZero checkpoints
+        run: |
+          git apply --whitespace=nowarn --include=benchmark_az_model.py probzero-openspiel-benchmark.patch
+          git apply --whitespace=nowarn --include=benchmark_az_model.py probzero-matched-work.patch
+          python -u - <<'PY'
+          import json
+          from pathlib import Path
+
+          import numpy as np
+          import pyspiel
+          import torch
+          from open_spiel.python.algorithms import mcts
+          from open_spiel.python.algorithms.alpha_zero.evaluator import AlphaZeroEvaluator
+
+          from benchmark_az_model import SharedAlphaZeroModel
+          from config import Config
+          from network.model import ProbZeroNet
+
+
+          class ProbZeroPredictor(SharedAlphaZeroModel):
+              def inference(self, observation, legals_mask):
+                  value, policy = super().inference(observation, legals_mask)
+                  stones = np.asarray(observation).reshape(3, 4, 4)[:2]
+                  return (-value if int(stones.sum()) % 2 else value), policy
+
+
+          def checkpoint_dir(download, pattern):
+              matches = list(Path(download).rglob(pattern))
+              if len(matches) != 1:
+                  raise RuntimeError(f"Expected one {pattern} in {download}, found {len(matches)}")
+              return matches[0].parent
+
+
+          def records(path):
+              return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+          def predictor(path, *, probzero):
+              model = ProbZeroNet(4, 64, 4, 16)
+              with torch.serialization.safe_globals([Config]):
+                  checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+              model.load_state_dict(checkpoint["model_state_dict"] if probzero else checkpoint)
+              implementation = ProbZeroPredictor if probzero else SharedAlphaZeroModel
+              return implementation(model, 1e-3, 1e-4)
+
+
+          def play_one(game, prob, alpha, opening, side):
+              state = game.new_initial_state()
+              state.apply_action(opening)
+              bots = [mcts.MCTSBot(
+                  game, 1.41, 80, AlphaZeroEvaluator(game, candidate), solve=False,
+                  random_state=np.random.RandomState(12746 + opening),
+                  child_selection_fn=mcts.SearchNode.puct_value, dont_return_chance_node=True,
+              ) for candidate in (prob, alpha)]
+              while not state.is_terminal():
+                  bot = bots[int(state.current_player() != side)]
+                  state.apply_action(bot.mcts_search(state).best_child().action)
+              return int(state.returns()[side] == 1)
+
+
+          def run(emit):
+              torch.set_num_threads(1)
+              torch.set_num_interop_threads(1)
+              game = pyspiel.load_game("hex", {"board_size": 4, "swap": False, "plain_obs_tensor": True})
+              original = checkpoint_dir("original", "alphazero_cycle_100.pt")
+              shuffled_dir = checkpoint_dir("batching", "shuffled/model_cycle_100.pt")
+              balanced_dir = shuffled_dir.with_name("balanced")
+              originals = records(original / "cycles.jsonl")
+              batching = records(shuffled_dir.parent / "results.jsonl")
+              targets = list(range(5, 101, 5))
+              alpha_positions = {r["cycle"]: r["alphazero_cumulative_positions"]
+                                 for r in originals if r["event"] == "cycle" and r["cycle"] in targets}
+              arm_positions = {arm: {r["cycle"]: r["cumulative_positions"] for r in batching
+                                    if r["event"] == "cycle" and r["arm"] == arm and r["cycle"] in targets}
+                               for arm in ("balanced", "shuffled")}
+              for checkpoints in (alpha_positions, *arm_positions.values()):
+                  if sorted(checkpoints) != targets or not all(checkpoints.values()):
+                      raise RuntimeError("A training artifact is missing checkpoint budget records")
+
+              original_scores = {r["cycle"]: r["probzero_wins"] for r in originals if r["event"] == "arena"}
+              for alpha_cycle in targets:
+                  target = alpha_positions[alpha_cycle]
+                  alpha = predictor(original / f"alphazero_cycle_{alpha_cycle}.pt", probzero=False)
+                  row = {"event": "arena", "alpha_cycle": alpha_cycle, "alpha_positions": target,
+                         "simulations": 80, "games_per_arm": 32,
+                         "earlier_original_probzero_wins": original_scores[alpha_cycle]}
+                  for arm, folder in (("balanced", balanced_dir), ("shuffled", shuffled_dir)):
+                      budgets = arm_positions[arm]
+                      cycle = min(budgets, key=lambda c: (abs(budgets[c] - target), c))
+                      prob = predictor(folder / f"model_cycle_{cycle}.pt", probzero=True)
+                      wins = 0
+                      for opening in game.new_initial_state().legal_actions():
+                          for side in (0, 1):
+                              won = play_one(game, prob, alpha, opening, side)
+                              wins += won
+                              emit({"event": "game", "arm": arm, "alpha_cycle": alpha_cycle,
+                                    "probzero_cycle": cycle, "opening": opening, "probzero_side": side,
+                                    "probzero_win": bool(won)})
+                      row[arm] = {"cycle": cycle, "positions": budgets[cycle], "wins": wins}
+                  emit(row)
+
+
+          with Path("batch-vs-alpha.jsonl").open("x", encoding="utf-8", buffering=1) as output:
+              def emit(record):
+                  line = json.dumps(record, allow_nan=False)
+                  output.write(line + "\n")
+                  if record["event"] == "arena":
+                      print(line, flush=True)
+
+              run(emit)
+          PY
+      - name: Summarize checkpoint results
+        if: always()
+        run: |
+          if [[ -f batch-vs-alpha.jsonl ]]; then
+            {
+              echo 'Each arm plays 32 games per row against the same AlphaZero checkpoint. ProbZero checkpoints are selected by nearest measured self-play positions.'
+              echo
+              echo '| AlphaZero cycle | AlphaZero positions | Balanced cycle | Balanced positions | Balanced wins | Shuffled cycle | Shuffled positions | Shuffled wins |'
+              echo '|---:|---:|---:|---:|---:|---:|---:|---:|'
+              jq -r 'select(.event == "arena") | [.alpha_cycle, .alpha_positions, .balanced.cycle, .balanced.positions, .balanced.wins, .shuffled.cycle, .shuffled.positions, .shuffled.wins] | "| " + (map(tostring) | join(" | ")) + " |"' batch-vs-alpha.jsonl
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex-batch-weights-vs-alpha-results
+          path: batch-vs-alpha.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
