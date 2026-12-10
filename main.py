@@ -169,6 +169,8 @@ def parse_args():
     train_parser.add_argument("--balance-batch-weights", action="store_true",
                               help="Balance total visit weight across training minibatches")
 
+    train_parser.add_argument("--inference-games", type=int, default=0,
+                              help="Batch leaves across this many concurrent games on one model (0: sequential)")
     train_parser.add_argument("--multi-worker", action="store_true",
                               help="Run parallel self-play workers in one PBS GPU job")
     train_parser.add_argument("--single-node", action="store_true",
@@ -310,6 +312,7 @@ def build_config(args) -> Config:
         config.normalize_outcome_weights = args.normalize_outcome_weights
 
         # New orchestration settings.
+        config.inference_games = args.inference_games
         config.num_workers = args.workers
         config.gpu_id = args.gpu_id
         config.checkpoint_every = args.checkpoint_every
@@ -341,6 +344,10 @@ def build_config(args) -> Config:
 
 def cmd_train(args):
     """Run synchronous or shell-parallelized training."""
+    if args.inference_games < 0:
+        raise ValueError("--inference-games must be nonnegative")
+    if args.multi_worker and args.inference_games:
+        raise ValueError("Shared inference requires a single model process. Remove --multi-worker.")
     if args.multi_worker and args.single_node:
         raise ValueError("Use either --multi-worker or --single-node, not both.")
 

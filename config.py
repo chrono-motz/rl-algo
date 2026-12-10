@@ -42,6 +42,7 @@ class Config:
     log_interval: int = 1
 
     # ── Parallel Self-Play ──────────────────────────────────────────────
+    inference_games: int = 0  # Zero selects the original sequential RNG stream.
     multi_worker: bool = False
     num_workers: int = 16
     gpu_id: int = 0

@@ -21,7 +21,7 @@ from random import Random
 from config import Config
 from network.model import ProbZeroNet
 from training.batch_sampler import WeightBalancedBatchSampler
-from training.self_play import TrainingSample, self_play_trajectory
+from training.self_play import TrainingSample, self_play_trajectory, shared_self_play
 
 
 # ── Replay Buffer Dataset ────────────────────────────────────────────────────
@@ -312,8 +312,12 @@ class SynchronousTrainingLoop:
 
             cycle_samples: List[TrainingSample] = []
 
-            for g in range(self.config.games_per_cycle):
-                samples = self_play_trajectory(self.model, self.config)
+            if self.config.inference_games:
+                games = shared_self_play(self.model, self.config, cycle)
+            else:
+                games = (self_play_trajectory(self.model, self.config)
+                         for _ in range(self.config.games_per_cycle))
+            for samples in games:
                 cycle_samples.extend(samples)
 
             if self.config.use_replay_buffer:

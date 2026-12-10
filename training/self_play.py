@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from hex.game import HexState, HexGame
 from probzero.node import SearchNode
 from probzero.search import (
-    execute_simulation_batch, safe_arctanh, search_action_weights
+    SearchRound, evaluate_rounds, safe_arctanh, search_action_weights
 )
 from config import Config
 
@@ -127,7 +127,43 @@ def self_play_trajectory(
     Returns:
         List of TrainingSample from the entire search graph.
     """
+    return _run_group(model, config, [_trajectory(config, np.random, observe_game)])[0]
+
+
+def shared_self_play(model: torch.nn.Module, config: Config, cycle: int):
+    """Generate each game with its own RNG, independent of the group width."""
+    width = config.inference_games
+    if width < 1:
+        raise ValueError("Shared inference needs at least one game per group")
+    for start in range(0, config.games_per_cycle, width):
+        group = []
+        for index in range(start, min(start + width, config.games_per_cycle)):
+            rng = np.random.default_rng([config.seed, cycle, index])
+            group.append(_trajectory(config, rng))
+        yield from _run_group(model, config, group)
+
+
+def _run_group(model, config, games):
+    """Advance live games one round at a time and return samples in input order."""
     device = config.resolve_device()
+    results = [None] * len(games)
+    active = dict(enumerate(games))
+    while active:
+        requests = []
+        for index, game in list(active.items()):
+            try:
+                requests.append(next(game))
+            except StopIteration as completed:
+                results[index] = completed.value
+                del active[index]
+        if requests:
+            evaluate_rounds(requests, model, config.temperature, config.terminal_logit,
+                            device, config.binary_hex_targets)
+    return results
+
+
+def _trajectory(config, rng, observe_game=None):
+    """Yield one round whenever this game's frontier needs evaluation."""
     game = HexGame(config.board_size)
     state = game.initial_state()
 
@@ -142,37 +178,16 @@ def self_play_trajectory(
     original_root = root
 
     # ── Play the game ────────────────────────────────────────────────────
-    move_count = 0
     played = []
     edge_counts = {} if observe_game is not None else None
 
-    execute_simulation_batch(
-        root=root,
-        V=1,
-        model=model,
-        transposition_table=transposition_table,
-        tau=config.temperature,
-        terminal_logit=config.terminal_logit,
-        device=device,
-        binary_hex_targets=config.binary_hex_targets,
-    )
+    yield SearchRound(root, 1, transposition_table, rng=rng)
 
     while not state.is_terminal():
         if observe_game is not None:
             played.append(root.state.hash())
-        # Execute B batches of probabilistic search
-        for b in range(config.num_batches):
-            execute_simulation_batch(
-                root=root,
-                V=config.num_particles,
-                model=model,
-                transposition_table=transposition_table,
-                tau=config.temperature,
-                terminal_logit=config.terminal_logit,
-                device=device,
-                binary_hex_targets=config.binary_hex_targets,
-                edge_counts=edge_counts,
-            )
+        for _ in range(config.num_batches):
+            yield SearchRound(root, config.num_particles, transposition_table, edge_counts, rng)
 
         # Sample action from the updated search policy
         policy = root.get_search_policy()
@@ -195,25 +210,12 @@ def self_play_trajectory(
                 legal_policy[a] = 1.0 / len(legal)
 
         # Sample action
-        action = np.random.choice(len(legal_policy), p=legal_policy)
+        action = rng.choice(len(legal_policy), p=legal_policy)
 
         # Advance game
         state = state.apply(action)
-        move_count += 1
 
-        # Reuse subtree: advance root to the chosen child
-        if action in root.children:
-            root = root.children[action]
-        else:
-            # Child wasn't expanded — create new root
-            # root = SearchNode(state)
-            # h = state.hash()
-            # if h in transposition_table:
-            #     root = transposition_table[h]
-            # else:
-            #     transposition_table[h] = root
-
-            raise RuntimeError(f"Chosen action {action} not found in root children. ")
+        root = root.children[action]
 
     # ── Post-game: Compute ground-truth outcomes along terminal paths ────
     compute_target_outcomes(

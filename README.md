@@ -76,13 +76,29 @@ The pinned OpenSpiel benchmark environment has been exercised on Linux with Pyth
 | [`evaluation/`](evaluation/) | Exact 4×4 labels, native matches, and research comparisons |
 | [`tests/`](tests/) | Regression tests for search and training targets |
 
-## GPU development
+## Shared inference across games
 
-The synchronous trainer supports CPU and CUDA. The existing `--multi-worker` mode starts separate self-play processes that each load the checkpoint onto one selected GPU. Set `--games` equal to `--workers` for that mode.
-
-The planned GPU work is to batch requests from multiple games through a shared model. Start from the leaf evaluation in [`probzero/search.py`](probzero/search.py) and the worker coordinator in [`training/parallel.py`](training/parallel.py). Use the synchronous path as the comparison for policy, value, outcome targets, and evaluated-position counts.
+Use `--inference-games K` to collect the next search frontier from up to K live games. One model evaluates all active leaves together, then each game backs up its own graph. A group can finish with fewer games than K. The final group handles any remaining games. Memory usage grows with the number of live search graphs.
 
 ```bash
+python main.py train --board-size 5 --device cuda --inference-games 4 --games 20 --cycles 100 --particles 16 --batches 10 --head-channels 16 --no-buffer --outcome-value-bootstrap --normalize-outcome-weights --explored-policy-targets --balance-batch-weights --checkpoint-dir checkpoints/shared
+```
+
+| Setting | Behavior |
+| --- | --- |
+| `--inference-games 0` (default) | Synchronous self-play using the original NumPy random stream |
+| `--inference-games 1` | One game at a time, using an independent seed for each game |
+| `--inference-games 4` | Up to four games per model call with the same per-game seed scheme |
+| `--multi-worker` | Separate model copies in worker processes on one GPU. Set `--games` equal to `--workers`. Use this mode separately from shared inference. |
+
+### Benchmark the inference batch size
+
+Compare widths starting at **1** to pair games by seed, cycle, and game index. The benchmark uses a fixed initialized network, warms up each width, and prints one JSON record per repeat. It measures self-play time including target extraction, evaluated positions, network calls, batch occupancy, and peak allocated CUDA memory. Compare position and sample counts alongside throughput. Small numerical differences between batch sizes can change stochastic play.
+
+```bash
+python -m evaluation.benchmark_inference --device cuda --games 8 --widths 1 2 4 8 --repeats 3
+python -m evaluation.benchmark_inference --device cpu --games 4 --widths 1 4 --repeats 1
 python -m unittest discover -s tests -v
 ```
 
+The shared path currently advances each group one search round at a time. CPU game logic runs in a single process. The regression test checks the training samples and their order with a deterministic model across uneven groups. GPU throughput still needs validation on CUDA hardware.

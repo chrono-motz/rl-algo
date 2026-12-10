@@ -12,7 +12,7 @@ import math
 import numpy as np
 import torch
 import torch.nn.functional as F
-from typing import Dict, List, Optional, Set, Tuple
+from typing import NamedTuple, Dict, List, Optional, Set, Tuple
 
 from probzero.node import SearchNode
 
@@ -46,6 +46,7 @@ def route_particles(
     tau: float = 1.0,
     *,
     edge_counts: Optional[Dict[Tuple[int, int], int]] = None,
+    rng=np.random,
 ):
     """
     Phase 1: Route V particles down the search DAG via probabilistic sampling.
@@ -95,7 +96,7 @@ def route_particles(
 
     # ── Multinomial sampling of particle assignments ─────────────────────
     try:
-        assignments = np.random.multinomial(V, dist_probs)
+        assignments = rng.multinomial(V, dist_probs)
     except ValueError:
         # Fallback: distribute evenly
         assignments = np.zeros(len(dist_probs), dtype=int)
@@ -117,7 +118,7 @@ def route_particles(
                 edge_counts[key] = edge_counts.get(key, 0) + v_count
             vol += route_particles(
                 node.children[action], v_count,
-                transposition_table, eval_queue, tau, edge_counts=edge_counts
+                transposition_table, eval_queue, tau, edge_counts=edge_counts, rng=rng
             )
 
     # ── Expand from unexplored bucket ────────────────────────────────────
@@ -278,6 +279,15 @@ def backpropagate_search(
 
 # ── Section S3: Batched Inference Coordinator ────────────────────────────────
 
+class SearchRound(NamedTuple):
+    """One search frontier, with all mutable state owned by one game."""
+    root: SearchNode
+    volume: int
+    table: Dict[int, SearchNode]
+    edge_counts: Optional[Dict[Tuple[int, int], int]] = None
+    rng: object = np.random
+
+
 @torch.no_grad()
 def execute_simulation_batch(
     root: SearchNode,
@@ -309,21 +319,14 @@ def execute_simulation_batch(
         terminal_logit: Hardcoded logit magnitude for terminal states.
         device: Torch device string.
     """
+    request = SearchRound(root, V, transposition_table, edge_counts)
+    evaluate_rounds([request], model, tau, terminal_logit, device, binary_hex_targets)
+
+
+def _frontier(request: SearchRound, tau: float, terminal_logit: float):
     eval_queue: List[SearchNode] = []
-
-    # 1. Top-down routing
-    route_particles(root, V, transposition_table, eval_queue, tau, edge_counts=edge_counts)
-
-    if not eval_queue:
-        # All particles went to already-instantiated nodes, or no branch needed expansion
-        # Still update the backed-up search values
-        backpropagate_search(root, tau, binary_hex_targets=binary_hex_targets)
-        return
-
-    # 2. Separate terminal and active nodes
-    active_nodes: List[SearchNode] = []
-    batch_encodings: List[np.ndarray] = []
-
+    route_particles(request.root, request.volume, request.table, eval_queue, tau,
+                    edge_counts=request.edge_counts, rng=request.rng)
     for node in eval_queue:
         if node.is_instantiated:
             # Already evaluated (transposition hit) — skip
@@ -345,25 +348,24 @@ def execute_simulation_batch(
             # Mark ancestors as on terminal path
             _propagate_terminal_flag(node)
         else:
-            active_nodes.append(node)
-            batch_encodings.append(node.state.encode())
+            yield node
 
-    # 3. Synchronous GPU/CPU forward pass
-    if active_nodes:
-        batch_tensor = torch.tensor(
-            np.stack(batch_encodings), dtype=torch.float32
-        ).to(device)
 
+@torch.no_grad()
+def evaluate_rounds(requests: List[SearchRound], model: torch.nn.Module, tau: float,
+                    terminal_logit: float, device: str, binary_hex_targets: bool):
+    """Evaluate one round per independent game, then back up each graph separately."""
+    leaves = [(node, request.table) for request in requests
+              for node in _frontier(request, tau, terminal_logit)]
+    if leaves:
+        encodings = np.stack([node.state.encode() for node, _ in leaves])
         model.eval()
-        policy_logits, value_logits, outcome_logits = model(batch_tensor)
+        policies, values, outcomes = model(torch.from_numpy(encodings).to(device))
+        policy_logits = policies.cpu().numpy()
+        value_logits = values.cpu().numpy().squeeze(-1)
+        outcome_logits = outcomes.cpu().numpy().squeeze(-1)
 
-        # Move back to CPU
-        policy_logits = policy_logits.cpu().numpy()
-        value_logits = value_logits.cpu().numpy().squeeze(-1)
-        outcome_logits = outcome_logits.cpu().numpy().squeeze(-1)
-
-        # 4. Scatter outputs to nodes
-        for i, node in enumerate(active_nodes):
+        for i, (node, transposition_table) in enumerate(leaves):
             node.v = float(value_logits[i])
             node.z_net = float(outcome_logits[i])
             node.z = node.z_net
@@ -398,8 +400,9 @@ def execute_simulation_batch(
                     node.children[action] = child_node
 
 
-    # 5. Bottom-up backpropagation
-    backpropagate_search(root, tau, binary_hex_targets=binary_hex_targets)
+    # Terminal-only rounds still carry new search information.
+    for request in requests:
+        backpropagate_search(request.root, tau, binary_hex_targets=binary_hex_targets)
 
 
 def _propagate_terminal_flag(node: SearchNode):
