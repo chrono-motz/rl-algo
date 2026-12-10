@@ -245,8 +245,12 @@ def backpropagate_search(
         return
 
     # ── Compute P_exp and P_unexp ────────────────────────────────────────
-    P_exp = sum(prior[a] for a in explored)
-    P_exp = min(P_exp, 1.0)
+    # A float32 residual on a fully searched node can grow into a large
+    # logit error under atanh near a forced win or loss.
+    if len(explored) == len(node.legal_actions):
+        P_exp = 1.0
+    else:
+        P_exp = min(math.fsum(prior[a] for a in explored), 1.0)
     P_unexp = max(0.0, 1.0 - P_exp)
 
     # ── Derive softmax weights W over explored children ──────────────────

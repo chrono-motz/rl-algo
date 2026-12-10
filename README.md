@@ -101,4 +101,6 @@ python -m evaluation.benchmark_inference --device cpu --games 4 --widths 1 4 --r
 python -m unittest discover -s tests -v
 ```
 
+On this branch, fully explored nodes assign exactly 100% of the probability mass to their children. This prevents rounding error in the unexplored mass from distorting backups near forced outcomes. The earlier benchmark runs use their original search code.
+
 The shared path currently advances each group one search round at a time. CPU game logic runs in a single process. The regression test checks the training samples and their order with a deterministic model across uneven groups. GPU throughput still needs validation on CUDA hardware.

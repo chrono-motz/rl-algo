@@ -7,6 +7,9 @@ import numpy as np
 import torch
 
 from config import Config
+from hex.game import HexState
+from probzero.node import SearchNode
+from probzero.search import backpropagate_search, safe_arctanh
 from training.self_play import shared_self_play
 
 
@@ -26,6 +29,21 @@ class CountingModel(torch.nn.Module):
 
 
 class SharedInferenceTest(unittest.TestCase):
+    def test_fully_explored_node_has_no_residual_bootstrap_mass(self):
+        root = SearchNode(HexState(2))
+        root.is_instantiated = True
+        root.prior = np.full(4, 0.24999994, dtype=np.float32)
+        root.v_net = root.z_net = -2.0
+        for move in root.legal_actions:
+            child = SearchNode(root.state.apply(move))
+            child.is_instantiated = True
+            child.v = child.v_target = -10.0
+            root.children[move] = child
+        backpropagate_search(root)
+        self.assertAlmostEqual(root.v, safe_arctanh(1.0))
+        self.assertAlmostEqual(root.v_target, safe_arctanh(1.0))
+        self.assertAlmostEqual(float(root.prior.sum()), 1.0)
+
     def test_game_targets_and_order_survive_uneven_groups(self):
         config = Config(board_size=3, num_particles=5, num_batches=3, seed=932,
                         games_per_cycle=5, inference_games=1, device="cpu",
