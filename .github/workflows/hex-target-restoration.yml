@@ -1,0 +1,720 @@
+name: Hex ProbZero target restoration
+on:
+  push:
+    branches: [codex/hex-cpu-benchmark]
+    paths: [.github/workflows/hex-target-restoration.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [bootstrap, outcome-weights, explored-policy, binary-hex]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      JAX_PLATFORMS: cpu
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex-original-cycles
+          run-id: 48385224434
+          github-token: ${{ github.token }}
+          path: original
+      - name: Install pinned CPU dependencies
+        run: |
+          python -m pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements_aqua.txt
+      - name: Apply the tested Python changes
+        run: |
+          git apply --whitespace=nowarn --include=benchmark_az_model.py probzero-openspiel-benchmark.patch
+          git apply --whitespace=nowarn --include=benchmark_az_model.py probzero-matched-work.patch
+          git apply --whitespace=nowarn --include=training/trainer.py probzero-original-cycles.patch
+          git apply <<'PATCH'
+          diff --git a/config.py b/config.py
+          index 9ab08b6..bc71c14 100644
+          --- a/config.py
+          +++ b/config.py
+          @@ -56,6 +56,13 @@ class Config:
+               # ── Reproducibility ─────────────────────────────────────────────────
+               seed: int = 12345
+
+          +    # Match total visit weight across full training batches when enabled.
+          +    balance_batch_weights: bool = False
+          +    outcome_value_bootstrap: bool = False
+          +    normalize_outcome_weights: bool = False
+          +    explored_policy_targets: bool = False
+          +    binary_hex_targets: bool = False
+          +
+               @property
+               def action_size(self) -> int:
+                   return self.board_size * self.board_size
+          diff --git a/probzero/node.py b/probzero/node.py
+          index f088518..5608cad 100644
+          --- a/probzero/node.py
+          +++ b/probzero/node.py
+          @@ -21,7 +21,9 @@ class SearchNode:
+                   state:            The HexState at this node.
+                   v:                Search-updated value logit (for guiding search).
+                   z:                Search-updated outcome target logit (for training).
+          -        v_net:            Raw network value logit (preserved for backprop formula).
+          +        v_net:            Raw network value logit.
+          +        z_net:            Raw network outcome logit.
+          +        v_target:         Value training logit backed up from outcome predictions.
+                   prior:            Full prior π(a|s) from softmax(p_net), shape (action_size,).
+                   children:         Dict mapping action → child SearchNode (explored actions).
+                   parents:          List of parent SearchNodes (DAG support).
+          @@ -33,7 +35,7 @@ class SearchNode:
+               """
+
+               __slots__ = [
+          -        'state', 'v', 'z', 'v_net', 'prior', 'children', 'parents',
+          +        'state', 'v', 'z', 'v_net', 'z_net', 'v_target', 'prior', 'children', 'parents',
+                   'visits', 'is_instantiated', 'on_terminal_path', 'is_terminal',
+                   'terminal_outcome', '_legal_actions', '_legal_mask',
+               ]
+          @@ -43,6 +45,8 @@ class SearchNode:
+                   self.v: float = 0.0
+                   self.z: float = 0.0
+                   self.v_net: float = 0.0
+          +        self.z_net: float = 0.0
+          +        self.v_target: float = 0.0
+                   self.prior: Optional[np.ndarray] = None  # Set after NN eval
+
+                   self.children: Dict[int, 'SearchNode'] = {}
+          diff --git a/probzero/search.py b/probzero/search.py
+          index 377fc1b..21231a6 100644
+          --- a/probzero/search.py
+          +++ b/probzero/search.py
+          @@ -209,10 +209,21 @@ def expand_and_queue(
+
+           # ── Phase 2: Search Value Backpropagation ────────────────────────────────────
+
+          +def search_action_weights(child_values: np.ndarray, tau: float, binary_hex_targets: bool) -> np.ndarray:
+          +    # In no-draw Hex, the probability that a move alone wins is its win
+          +    # probability times every other move's loss probability. Normalizing
+          +    # cancels the common product of loss probabilities and leaves win odds.
+          +    # Under p(win) = (1 + tanh(logit)) / 2, log odds are 2 * logit.
+          +    scale = 2.0 if binary_hex_targets else 1.0
+          +    return softmax(-scale * child_values / max(tau, 1e-8))
+          +
+          +
+           def backpropagate_search(
+               node: SearchNode,
+               tau: float = 1.0,
+               visited: Optional[Set[int]] = None,
+          +    *,
+          +    binary_hex_targets: bool = False,
+           ):
+               """
+               Phase 2: Bottom-up backpropagation of search values.
+          @@ -243,7 +254,7 @@ def backpropagate_search(
+
+               for action in node.explored_actions:
+                   child = node.children[action]
+          -        backpropagate_search(child, tau, visited)
+          +        backpropagate_search(child, tau, visited, binary_hex_targets=binary_hex_targets)
+
+               explored = node.explored_actions
+               if not explored:
+          @@ -261,8 +272,7 @@ def backpropagate_search(
+               # ── Derive softmax weights W over explored children ──────────────────
+               # W = Softmax(-v(s') / τ) — negated because opponent's value is our loss
+               child_values = np.array([node.children[a].v for a in explored], dtype=np.float64)
+          -    weight_logits = -child_values / max(tau, 1e-8)
+          -    W = softmax(weight_logits)
+          +    W = search_action_weights(child_values, tau, binary_hex_targets)
+
+               # ── Update prior for explored actions ────────────────────────────────
+               for i, action in enumerate(explored):
+          @@ -271,12 +281,17 @@ def backpropagate_search(
+               # ── Compute bounded expectation E[v] ─────────────────────────────────
+               # E[v] = Σ π(s'|s) · (-tanh(v(s'))) + P_unexp · tanh(v_net(s))
+               E_v = 0.0
+          +    E_target = 0.0
+               for i, action in enumerate(explored):
+                   pi_sa = W[i] * P_exp
+          -        E_v += pi_sa * (-math.tanh(node.children[action].v))
+          +        child = node.children[action]
+          +        E_v -= pi_sa * math.tanh(child.v)
+          +        E_target -= pi_sa * math.tanh(child.v_target)
+
+               # Unexplored mass uses the network's original value estimate
+               E_v += P_unexp * math.tanh(node.v_net)
+          +    E_target += P_unexp * math.tanh(node.z_net)
+          +    node.v_target = safe_arctanh(E_target)
+
+               # ── Invert to logit space ────────────────────────────────────────────
+               node.v = safe_arctanh(E_v)
+          @@ -293,6 +308,8 @@ def execute_simulation_batch(
+               tau: float = 1.0,
+               terminal_logit: float = 10.0,
+               device: str = "cpu",
+          +    *,
+          +    binary_hex_targets: bool = False,
+           ):
+               """
+               Section S3: Execute a single simulation batch.
+          @@ -320,7 +337,7 @@ def execute_simulation_batch(
+               if not eval_queue:
+                   # All particles went to already-instantiated nodes
+                   # Still need to backpropagate
+          -        backpropagate_search(root, tau)
+          +        backpropagate_search(root, tau, binary_hex_targets=binary_hex_targets)
+                   return
+
+               # 2. Separate terminal and active nodes
+          @@ -339,6 +356,8 @@ def execute_simulation_batch(
+                       node.v = logit
+                       node.z = logit
+                       node.v_net = logit
+          +            node.z_net = logit
+          +            node.v_target = logit
+                       node.is_instantiated = True
+                       node.on_terminal_path = True
+                       node.visits = 1
+          @@ -366,7 +385,9 @@ def execute_simulation_batch(
+                   # 4. Scatter outputs to nodes
+                   for i, node in enumerate(active_nodes):
+                       node.v = float(value_logits[i])
+          -            node.z = float(outcome_logits[i])
+          +            node.z_net = float(outcome_logits[i])
+          +            node.z = node.z_net
+          +            node.v_target = node.z_net
+                       node.v_net = float(value_logits[i])
+
+                       # Compute prior: softmax over LEGAL action logits only
+          @@ -398,7 +419,7 @@ def execute_simulation_batch(
+
+
+               # 5. Bottom-up backpropagation
+          -    backpropagate_search(root, tau)
+          +    backpropagate_search(root, tau, binary_hex_targets=binary_hex_targets)
+
+
+           def _propagate_terminal_flag(node: SearchNode):
+          diff --git a/training/self_play.py b/training/self_play.py
+          index 4769375..c4b5212 100644
+          --- a/training/self_play.py
+          +++ b/training/self_play.py
+          @@ -14,7 +14,7 @@ from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+           from hex.game import HexState, HexGame
+           from probzero.node import SearchNode
+           from probzero.search import (
+          -    execute_simulation_batch, softmax, safe_arctanh
+          +    execute_simulation_batch, safe_arctanh, search_action_weights
+           )
+           from config import Config
+
+          @@ -25,11 +25,12 @@ class TrainingSample(NamedTuple):
+               """Single training sample extracted from the search tree."""
+               state_encoding: np.ndarray    # (2, N, N) board encoding
+               search_policy: np.ndarray     # (N*N,) search policy distribution
+          -    value_logit: float            # v(s) search-updated value logit
+          +    value_logit: float            # Value training target in the search logit representation
+               outcome_logit: float          # z(s) search-updated outcome logit
+               weight: float                 # Visit count (sample weight)
+               legal_mask: np.ndarray        # (N*N,) binary mask of legal actions
+               on_terminal_path: bool        # Whether node is on a terminal path
+          +    policy_mask: Optional[np.ndarray] = None  # Defaults to all legal moves
+
+
+           # ── Phase 3: Ground-Truth Outcome Targets ────────────────────────────────────
+          @@ -38,6 +39,8 @@ def compute_target_outcomes(
+               node: SearchNode,
+               tau: float = 1.0,
+               visited: Optional[Set[int]] = None,
+          +    *,
+          +    binary_hex_targets: bool = False,
+           ):
+               """
+               Phase 3: Propagate ground-truth outcome targets (z) up terminal paths.
+          @@ -68,34 +71,29 @@ def compute_target_outcomes(
+               if not node.is_instantiated:
+                   return
+
+          -    # Recurse into children on terminal paths (bottom-up)
+          -    # for action, child in node.children.items():
+          -    #     if child.on_terminal_path:
+          -    #         compute_target_outcomes(child, tau, visited)
+          -
+          -    for action in node.explored_actions:
+          -        child = node.children[action]
+          -        if child.on_terminal_path:
+          -            compute_target_outcomes(child, tau, visited)
+          -
+               explored = node.explored_actions
+          -    if not explored:
+          -        return
+          +    for action in explored:
+          +        child = node.children[action]
+          +        if binary_hex_targets or child.on_terminal_path:
+          +            compute_target_outcomes(
+          +                child, tau, visited, binary_hex_targets=binary_hex_targets,
+          +            )
+
+          -    # Only compute z from explored children that are on terminal paths
+               terminal_children = [a for a in explored if node.children[a].on_terminal_path]
+          +    if binary_hex_targets:
+          +        # A transposition can acquire another parent after the terminal flag
+          +        # was first propagated. Recompute reachability through explored edges.
+          +        node.on_terminal_path = bool(terminal_children)
+
+               if not terminal_children:
+                   # No terminal-path children — z stays at network value
+                   return
+
+               # ── Derive weights using heuristic search values v ───────────────────
+          -    # Use ALL explored children for weighting (same as backprop)
+               child_values = np.array(
+                   [node.children[a].v for a in terminal_children], dtype=np.float64
+               )
+          -    weight_logits = -child_values / max(tau, 1e-8)
+          -    W = softmax(weight_logits)
+          +    W = search_action_weights(child_values, tau, binary_hex_targets)
+
+               # ── Compute ground-truth expectation E[z] ────────────────────────────
+               # E[z] = Σ W_s' · (-tanh(z(s'))) over explored children
+          @@ -145,14 +143,15 @@ def self_play_trajectory(
+               move_count = 0
+
+               execute_simulation_batch(
+          -                    root=root,
+          -                    V=1,
+          -                    model=model,
+          -                    transposition_table=transposition_table,
+          -                    tau=config.temperature,
+          -                    terminal_logit=config.terminal_logit,
+          -                    device=device,
+          -                )
+          +        root=root,
+          +        V=1,
+          +        model=model,
+          +        transposition_table=transposition_table,
+          +        tau=config.temperature,
+          +        terminal_logit=config.terminal_logit,
+          +        device=device,
+          +        binary_hex_targets=config.binary_hex_targets,
+          +    )
+
+               while not state.is_terminal():
+                   # Execute B batches of probabilistic search
+          @@ -165,6 +164,7 @@ def self_play_trajectory(
+                           tau=config.temperature,
+                           terminal_logit=config.terminal_logit,
+                           device=device,
+          +                binary_hex_targets=config.binary_hex_targets,
+                       )
+
+                   # Sample action from the updated search policy
+          @@ -209,7 +209,9 @@ def self_play_trajectory(
+                       raise RuntimeError(f"Chosen action {action} not found in root children. ")
+
+               # ── Post-game: Compute ground-truth outcomes along terminal paths ────
+          -    compute_target_outcomes(original_root, config.temperature)
+          +    compute_target_outcomes(
+          +        original_root, config.temperature, binary_hex_targets=config.binary_hex_targets,
+          +    )
+
+               # ── Extract full-tree dataset ────────────────────────────────────────
+               dataset: List[TrainingSample] = []
+          @@ -246,18 +248,30 @@ def _extract_samples(
+               if (node.is_instantiated
+                       and not node.is_terminal
+                       and node.visits >= config.min_visit_threshold):
+          +        policy_mask = None
+          +        if config.explored_policy_targets:
+          +            explored = node.explored_actions
+          +            if not explored:
+          +                return
+          +            policy_mask = np.zeros_like(node.legal_mask)
+          +            policy_mask[explored] = 1.0
+
+                   state_enc = node.state.encode()
+                   search_policy = node.get_search_policy()
+          +        if policy_mask is not None:
+          +            # As in the C++ trainer, explored mass scales this sample's
+          +            # policy loss. Conditioning the target would erase that signal.
+          +            search_policy *= policy_mask
+                   legal_mask = node.legal_mask
+
+                   sample = TrainingSample(
+                       state_encoding=state_enc,
+                       search_policy=search_policy,
+          -            value_logit=node.v,
+          +            value_logit=node.v_target if config.outcome_value_bootstrap else node.v,
+                       outcome_logit=node.z,
+                       weight=float(node.visits),
+                       legal_mask=legal_mask,
+                       on_terminal_path=node.on_terminal_path,
+          +            policy_mask=policy_mask,
+                   )
+                   dataset.append(sample)
+          diff --git a/training/trainer.py b/training/trainer.py
+          index 086b4b8..f23de2f 100644
+          --- a/training/trainer.py
+          +++ b/training/trainer.py
+          @@ -16,9 +16,11 @@ import torch.nn.functional as F
+           from torch.utils.data import Dataset, DataLoader
+           from typing import List, Optional, Tuple
+           from collections import deque
+          +from random import Random
+
+           from config import Config
+           from network.model import ProbZeroNet
+          +from training.batch_sampler import WeightBalancedBatchSampler
+           from training.self_play import TrainingSample, self_play_trajectory
+
+
+          @@ -43,13 +45,14 @@ class ReplayBuffer(Dataset):
+
+               def __getitem__(self, idx: int) -> Tuple:
+                   sample = self.buffer[idx]
+          +        policy_mask = sample.policy_mask if sample.policy_mask is not None else sample.legal_mask
+                   return (
+                       torch.tensor(sample.state_encoding, dtype=torch.float32),
+                       torch.tensor(sample.search_policy, dtype=torch.float32),
+                       torch.tensor(sample.value_logit, dtype=torch.float32),
+                       torch.tensor(sample.outcome_logit, dtype=torch.float32),
+                       torch.tensor(sample.weight, dtype=torch.float32),
+          -            torch.tensor(sample.legal_mask, dtype=torch.float32),
+          +            torch.tensor(policy_mask, dtype=torch.float32),
+                       torch.tensor(float(sample.on_terminal_path), dtype=torch.float32),
+                   )
+
+          @@ -86,13 +89,22 @@ def train_network(
+               if len(replay_buffer) == 0:
+                   return {"policy_loss": 0, "value_loss": 0, "outcome_loss": 0, "total_loss": 0}
+
+          -    dataloader = DataLoader(
+          -        replay_buffer,
+          -        batch_size=config.batch_size,
+          -        shuffle=True,
+          -        drop_last=False,
+          -        num_workers=0,
+          -    )
+          +    if config.balance_batch_weights:
+          +        seed = torch.randint(0, 2**32, ()).item()
+          +        batch_sampler = WeightBalancedBatchSampler(
+          +            (sample.weight for sample in replay_buffer.buffer),
+          +            config.batch_size,
+          +            Random(seed),
+          +        )
+          +        dataloader = DataLoader(replay_buffer, batch_sampler=batch_sampler, num_workers=0)
+          +    else:
+          +        dataloader = DataLoader(
+          +            replay_buffer,
+          +            batch_size=config.batch_size,
+          +            shuffle=True,
+          +            drop_last=False,
+          +            num_workers=0,
+          +        )
+
+               total_policy_loss = 0.0
+               total_value_loss = 0.0
+          @@ -117,10 +129,9 @@ def train_network(
+                       w_hat = weights / w_mean  # (batch,)
+
+                       # ── Policy Loss: Cross-Entropy over masked logits ────────────
+          -            # Mask illegal moves to -inf
+          -            illegal_mask = (masks < 0.5)  # True where illegal
+          +            excluded_moves = masks < 0.5
+                       masked_logits = pred_policy.clone()
+          -            masked_logits[illegal_mask] = float('-inf')
+          +            masked_logits[excluded_moves] = float('-inf')
+
+                       # Cross-entropy: -Σ π(a) · log(softmax(p̂_a))
+                       log_probs = F.log_softmax(masked_logits, dim=-1)
+          @@ -133,26 +144,32 @@ def train_network(
+                       # ── Value Loss: Binary Cross-Entropy ─────────────────────────
+                       # Map targets to probability space, use logits-based BCE for
+                       # numerical stability (handles extreme logit values gracefully)
+          -            p_v = torch.sigmoid(target_values)
+          +            # sigmoid(2x) = (1 + tanh(x)) / 2 in the binary Hex representation.
+          +            logit_scale = 2.0 if config.binary_hex_targets else 1.0
+          +            p_v = torch.sigmoid(logit_scale * target_values)
+
+                       # F.binary_cross_entropy_with_logits is stable: it uses
+                       # log-sum-exp internally instead of log(sigmoid(x))
+                       L_value = F.binary_cross_entropy_with_logits(
+          -                pred_value, p_v, reduction='none'
+          +                logit_scale * pred_value, p_v, reduction='none'
+                       )  # (batch,)
+
+                       value_loss = (w_hat * L_value).sum() / batch_size
+
+                       # ── Outcome Loss: BCE (only terminal-path samples) ───────────
+          -            p_z = torch.sigmoid(target_outcomes)
+          +            p_z = torch.sigmoid(logit_scale * target_outcomes)
+
+                       L_outcome = F.binary_cross_entropy_with_logits(
+          -                pred_outcome, p_z, reduction='none'
+          +                logit_scale * pred_outcome, p_z, reduction='none'
+                       )  # (batch,)
+
+                       # Apply only to terminal-path samples
+          -            num_terminal = is_terminal_path.sum().clamp(min=1e-8)
+          -            outcome_loss = (w_hat * is_terminal_path * L_outcome).sum() / num_terminal
+          +            if config.normalize_outcome_weights:
+          +                valid_weights = weights * is_terminal_path
+          +                outcome_loss = (valid_weights * L_outcome).sum() / valid_weights.sum().clamp(min=1e-8)
+          +            else:
+          +                num_terminal = is_terminal_path.sum().clamp(min=1e-8)
+          +                outcome_loss = (w_hat * is_terminal_path * L_outcome).sum() / num_terminal
+
+                       # ── Total Loss ───────────────────────────────────────────────
+                       total_loss = policy_loss + value_loss + outcome_loss
+          diff --git a/training/batch_sampler.py b/training/batch_sampler.py
+          new file mode 100644
+          index 0000000..e80caec
+          --- /dev/null
+          +++ b/training/batch_sampler.py
+          @@ -0,0 +1,51 @@
+          +"""Group replay positions into batches with similar total visit weight."""
+          +
+          +from collections.abc import Iterable, Iterator
+          +from heapq import heappop, heappush
+          +from math import isfinite
+          +from random import Random
+          +
+          +
+          +class WeightBalancedBatchSampler:
+          +    """Place each position into the lightest batch with an open slot.
+          +
+          +    Every epoch visits each position exactly once. A short final batch is
+          +    sampled uniformly before balancing the full batches.
+          +    """
+          +
+          +    def __init__(self, weights: Iterable[float], batch_size: int, rng: Random):
+          +        if batch_size < 1:
+          +            raise ValueError("batch_size must be positive")
+          +        self.weights = tuple(weights)
+          +        if any(not isfinite(weight) or weight < 0 for weight in self.weights):
+          +            raise ValueError("sample weights must be finite and nonnegative")
+          +        self.batch_size = batch_size
+          +        self.rng = rng
+          +        self.full_batches, self.remainder = divmod(len(self.weights), batch_size)
+          +
+          +    def __len__(self) -> int:
+          +        return self.full_batches + bool(self.remainder)
+          +
+          +    def __iter__(self) -> Iterator[list[int]]:
+          +        positions = list(range(len(self.weights)))
+          +        self.rng.shuffle(positions)
+          +        partial = []
+          +        if self.remainder:
+          +            partial = positions[-self.remainder:]
+          +            del positions[-self.remainder:]
+          +        positions.sort(key=self.weights.__getitem__, reverse=True)
+          +
+          +        batches = [[] for _ in range(self.full_batches)]
+          +        available = [(0.0, index) for index in range(self.full_batches)]
+          +
+          +        for position in positions:
+          +            total, index = heappop(available)
+          +            batch = batches[index]
+          +            batch.append(position)
+          +            if len(batch) < self.batch_size:
+          +                heappush(available, (total + self.weights[position], index))
+          +
+          +        self.rng.shuffle(batches)
+          +        yield from batches
+          +        if partial:
+          +            yield partial
+          PATCH
+          cat > benchmark_targets.py <<'PY'
+          """Compare full-tree ProbZero with shuffled and visit-weight-balanced batches."""
+
+          import argparse
+          import json
+          import random
+          from pathlib import Path
+
+          import numpy as np
+          import pyspiel
+          import torch
+          from open_spiel.python.algorithms import mcts
+          from open_spiel.python.algorithms.alpha_zero.evaluator import AlphaZeroEvaluator
+
+          from benchmark_az_model import SharedAlphaZeroModel
+          from config import Config
+          from network.model import ProbZeroNet
+          from training.trainer import SynchronousTrainingLoop
+
+
+          class ProbZeroPredictor(SharedAlphaZeroModel):
+              def inference(self, observation, legals_mask):
+                  value, policy = super().inference(observation, legals_mask)
+                  stones = np.asarray(observation).reshape(3, 4, 4)[:2]
+                  return (-value if int(stones.sum()) % 2 else value), policy
+
+
+          def train(root, emit, *, arm, cycles, games, checkpoint_every):
+              stage = ("bootstrap", "outcome-weights", "explored-policy", "binary-hex").index(arm)
+              seed = 12345
+              random.seed(seed)
+              np.random.seed(seed)
+              torch.manual_seed(seed)
+              config = Config(
+                  board_size=4, num_channels=64, num_res_blocks=4, head_channels=16,
+                  num_particles=16, num_batches=10, device="cpu", seed=seed,
+                  num_cycles=cycles, games_per_cycle=games, checkpoint_every=checkpoint_every,
+                  batch_size=256, use_replay_buffer=False, outcome_value_bootstrap=True,
+                  normalize_outcome_weights=stage >= 1, explored_policy_targets=stage >= 2,
+                  binary_hex_targets=stage >= 3,
+                  checkpoint_dir=str(root / arm),
+              )
+              emit({"event": "configuration", "arm": arm, **vars(config)})
+              loop = SynchronousTrainingLoop(config)
+              positions = previous_positions = steps = previous_steps = 0
+              checkpoints = []
+
+              def count_positions(model, inputs):
+                  nonlocal positions
+                  if not model.training:
+                      positions += inputs[0].shape[0]
+
+              def count_updates(_optimizer, _args, _kwargs):
+                  nonlocal steps
+                  steps += 1
+
+              def after_cycle(cycle, samples):
+                  nonlocal previous_positions, previous_steps
+                  nodes = positions - previous_positions
+                  updates = steps - previous_steps
+                  expected_updates = config.epochs_per_cycle * ((samples + config.batch_size - 1) // config.batch_size)
+                  if not nodes or not samples or updates != expected_updates:
+                      raise RuntimeError(f"Unexpected data or optimizer count for {arm}, cycle {cycle}")
+                  emit({"event": "cycle", "arm": arm, "cycle": cycle, "samples": samples,
+                        "positions": nodes, "cumulative_positions": positions, "updates": updates,
+                        "cumulative_updates": steps, **loop.loss_history[-1]})
+                  if cycle % checkpoint_every == 0 or cycle == cycles:
+                      checkpoints.append((cycle, positions))
+                  previous_positions, previous_steps = positions, steps
+
+              with loop.model.register_forward_pre_hook(count_positions):
+                  with loop.optimizer.register_step_post_hook(count_updates):
+                      loop.run(on_cycle_end=after_cycle)
+              return config, checkpoints
+
+
+          def predict_from_checkpoint(root, config, cycle):
+              checkpoint = torch.load(root / f"model_cycle_{cycle}.pt", map_location="cpu", weights_only=False)
+              model = ProbZeroNet(config.board_size, config.num_channels, config.num_res_blocks, config.head_channels)
+              model.load_state_dict(checkpoint["model_state_dict"])
+              return ProbZeroPredictor(model, config.learning_rate, config.weight_decay)
+
+
+          def evaluate(game, predictors, simulations):
+              wins = 0
+              games = 0
+              for opening in game.new_initial_state().legal_actions():
+                  for balanced_side in (0, 1):
+                      state = game.new_initial_state()
+                      state.apply_action(opening)
+                      bots = [mcts.MCTSBot(
+                          game, 1.41, simulations, AlphaZeroEvaluator(game, predictor), solve=False,
+                          random_state=np.random.RandomState(12746 + opening),
+                          child_selection_fn=mcts.SearchNode.puct_value, dont_return_chance_node=True,
+                      ) for predictor in predictors]
+                      while not state.is_terminal():
+                          bot = bots[int(state.current_player() != balanced_side)]
+                          state.apply_action(bot.mcts_search(state).best_child().action)
+                      wins += int(state.returns()[balanced_side] == 1)
+                      games += 1
+              return wins, games
+
+
+          def run(output, arm, smoke, emit):
+              torch.set_num_threads(1)
+              torch.set_num_interop_threads(1)
+              cycles, games, every = (2, 2, 1) if smoke else (100, 20, 5)
+              config, saved = train(output, emit, arm=arm, cycles=cycles, games=games, checkpoint_every=every)
+              if len(saved) != (2 if smoke else 20):
+                  raise RuntimeError("Missing expected checkpoints")
+              if smoke:
+                  if not all(np.isfinite(value) for value in torch.load(
+                      output / arm / "model_cycle_2.pt", map_location="cpu", weights_only=False,
+                  )["loss_history"][-1].values()):
+                      raise RuntimeError("Nonfinite smoke-test losses")
+                  saved = saved[:1]
+
+              alpha_matches = list(Path("original").rglob("alphazero_cycle_100.pt"))
+              if len(alpha_matches) != 1:
+                  raise RuntimeError("Expected the original AlphaZero checkpoint artifact")
+              alpha_path = alpha_matches[0].parent
+              rows = [json.loads(line) for line in (alpha_path / "cycles.jsonl").read_text().splitlines()]
+              alphas = [(r["cycle"], r["alphazero_cumulative_positions"]) for r in rows
+                        if r["event"] == "cycle" and r["cycle"] % 5 == 0]
+              if [entry[0] for entry in alphas] != list(range(5, 101, 5)):
+                  raise RuntimeError("Missing AlphaZero budget measurements")
+              old_scores = {r["cycle"]: r["probzero_wins"] for r in rows if r["event"] == "arena"}
+              game = pyspiel.load_game("hex", {"board_size": 4, "swap": False, "plain_obs_tensor": True})
+              for alpha_cycle, alpha_positions in (alphas[:1] if smoke else alphas):
+                  cycle, positions = min(saved, key=lambda pair: (abs(pair[1] - alpha_positions), pair[0]))
+                  prob = predict_from_checkpoint(output / arm, config, cycle)
+                  model = ProbZeroNet(4, 64, 4, 16)
+                  model.load_state_dict(torch.load(alpha_path / f"alphazero_cycle_{alpha_cycle}.pt",
+                                                   map_location="cpu", weights_only=True))
+                  alpha = SharedAlphaZeroModel(model, config.learning_rate, config.weight_decay)
+                  wins, games = evaluate(game, [prob, alpha], 4 if smoke else 80)
+                  emit({"event": "arena", "arm": arm, "cycle": cycle, "positions": positions,
+                        "alpha_cycle": alpha_cycle, "alpha_positions": alpha_positions,
+                        "wins": wins, "games": games, "old_shuffled_wins": old_scores[alpha_cycle]})
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--arm", required=True)
+              parser.add_argument("--output", type=Path, required=True)
+              parser.add_argument("--smoke", action="store_true")
+              args = parser.parse_args()
+              args.output.mkdir(parents=True, exist_ok=False)
+              with (args.output / "results.jsonl").open("x", encoding="utf-8", buffering=1) as out:
+                  def emit(record):
+                      line = json.dumps(record, allow_nan=False)
+                      out.write(line + "\n")
+                      print(line, flush=True)
+
+                  run(args.output, args.arm, args.smoke, emit)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+      - name: Smoke-test self-play, training, and checkpoint evaluation
+        run: python -u benchmark_targets.py --arm "$ARM" --output smoke --smoke
+      - name: Train 100 full cycles and compare saved checkpoints
+        run: python -u benchmark_targets.py --arm "$ARM" --output restoration
+      - name: Summarize checkpoint results
+        if: always()
+        run: |
+          if [[ -f restoration/results.jsonl ]]; then
+            {
+              echo '| AlphaZero cycle | AlphaZero positions | ProbZero cycle | ProbZero positions | Wins / 32 | Earlier shuffled wins / 32 |'
+              echo '|---:|---:|---:|---:|---:|---:|'
+              jq -r 'select(.event == "arena") | [.alpha_cycle,.alpha_positions,.cycle,.positions,.wins,.old_shuffled_wins] | "| " + (map(tostring) | join(" | ")) + " |"' restoration/results.jsonl
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex-target-restoration-${{ matrix.arm }}
+          path: |
+            restoration/**/model_cycle_*.pt
+            restoration/results.jsonl
+            smoke/results.jsonl
+          retention-days: 14
+          if-no-files-found: ignore
