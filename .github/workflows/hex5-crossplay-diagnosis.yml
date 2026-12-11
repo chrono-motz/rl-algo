@@ -1,0 +1,102 @@
+name: Diagnose the 5x5 AlphaZero reversal
+on:
+  push:
+    branches: [codex/frozen-counter-fix]
+    paths: [.github/workflows/hex5-crossplay-diagnosis.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+env:
+  JAX_PLATFORMS: cpu
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  crossplay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567, 45678, 56789]
+    env:
+      SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex5-full-${{ matrix.seed }}
+          run-id: 48624031488
+          github-token: ${{ github.token }}
+          path: models/old-pz
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex5-alpha-${{ matrix.seed }}
+          run-id: 48624031488
+          github-token: ${{ github.token }}
+          path: models/old-az
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-full-${{ matrix.seed }}
+          run-id: 48741211090
+          github-token: ${{ github.token }}
+          path: models/new-pz
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-alpha-${{ matrix.seed }}
+          run-id: 48741211090
+          github-token: ${{ github.token }}
+          path: models/new-az
+      - name: Cross-play all four learners with the same starts and PUCT
+        run: |
+          python -u - <<'PY'
+          import json
+          import os
+          from itertools import combinations
+          from pathlib import Path
+
+          import torch
+
+          from evaluation import hex5_longitudinal as legacy
+          from evaluation import native_study as native
+
+          torch.set_num_threads(1)
+          seed = int(os.environ["SEED"])
+          labels = ("old-pz", "old-az", "new-pz", "new-az")
+          cycles = {label: native.read_cycles(Path("models") / label) for label in labels}
+          starts = native.starting_positions(native.hex_game())
+          budget = min(rows[-1]["positions"] for rows in cycles.values())
+          selected = {
+              label: min((row for row in rows if row["checkpoint"]),
+                         key=lambda r: abs(r["positions"] - budget))
+              for label, rows in cycles.items()
+          }
+
+          def evaluator(label, row):
+              model = legacy.model_for_hex() if label.startswith("old") else native.model_for_hex()
+              path = Path("models") / label / f'cycle_{row["cycle"]:03d}.pt'
+              model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+              return native.ArenaEvaluator(model, player_zero_value=label.endswith("-az"))
+
+          with open("diagnosis.jsonl", "w", encoding="utf-8") as log:
+              native.write_event(log, {
+                  "seed": seed, "common_position_target": budget, "selected": selected,
+                  "final": {label: rows[-1] for label, rows in cycles.items()},
+              })
+              for left, right in combinations(labels, 2):
+                  games = native.play_arena(
+                      (evaluator(left, selected[left]), evaluator(right, selected[right])),
+                      80, starts,
+                  )
+                  native.write_event(log, {
+                      "seed": seed, "left": left, "right": right,
+                      "left_wins": sum(row["full_win"] for row in games), "games": games,
+                  })
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex5-crossplay-${{ matrix.seed }}
+          path: diagnosis.jsonl
