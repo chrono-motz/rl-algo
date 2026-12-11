@@ -1,0 +1,78 @@
+name: Hex calibration and frozen replay verification
+on:
+  push:
+    branches: [codex/frozen-counter-fix]
+    paths: [.github/workflows/hex-confirmation-calibration.yml]
+permissions:
+  contents: read
+  actions: read
+env:
+  JAX_PLATFORMS: cpu
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+jobs:
+  frozen-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567]
+    env:
+      SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-frozen-${{ matrix.seed }}
+          github-token: ${{ github.token }}
+          run-id: 48741211090
+          path: archived
+      - name: Replay the frozen teacher and verify equal updates and data hashes
+        run: |
+          python -u -m evaluation.native_study train --frozen --seed "$SEED" --arm full --cycles 20 --games 12 --output replay/full
+          python -u -m evaluation.native_study train --frozen --seed "$SEED" --arm matched --cycles 20 --games 12 --reference replay/full --output replay/matched
+          python -u -m evaluation.frozen_replay_report archived replay > replay/replay-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frozen-replay-${{ matrix.seed }}
+          path: |
+            replay/*/cycles.jsonl
+            replay/replay-report.json
+  tune-7x7:
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [20261, 20262]
+        search: [24, 32]
+    env:
+      SEED: ${{ matrix.seed }}
+      PARTICLES: ${{ matrix.search }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-pilot-7
+          github-token: ${{ github.token }}
+          run-id: 48741211090
+          path: pool
+      - name: Train equal-budget pilot models and evaluate against the frozen pool
+        run: |
+          if [ "$PARTICLES" -eq 24 ]; then SIMULATIONS=80; else SIMULATIONS=120; fi
+          time python -u -m evaluation.native_study train --board 7 --seed "$SEED" --particles "$PARTICLES" --arm full --cycles 10 --games 10 --every 5 --output pilot/full
+          time python -u -m evaluation.native_study train --board 7 --seed "$SEED" --alpha-simulations "$SIMULATIONS" --arm alpha --cycles 10 --every 5 --reference pilot/full --output pilot/alpha
+          python -u -m evaluation.hex7_fixed_pool --candidate pilot/full --pool pool --output pilot/full-pool.jsonl
+          python -u -m evaluation.hex7_fixed_pool --candidate pilot/alpha --pool pool --output pilot/alpha-pool.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tuning-7x7-${{ matrix.seed }}-${{ matrix.search }}
+          path: |
+            pilot/*/cycles.jsonl
+            pilot/*-pool.jsonl

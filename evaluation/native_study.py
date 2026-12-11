@@ -137,6 +137,20 @@ def train_probzero(args, model, log):
 
             for _ in range(args.games):
                 collected.extend(self_play_trajectory(teacher, config, observe_game=observe))
+            digest = None
+            if args.frozen:
+                fingerprint = sha256()
+                for sample in collected:
+                    for field in sample:
+                        if field is None:
+                            fingerprint.update(b"none")
+                            continue
+                        array = np.asarray(field)
+                        fingerprint.update(str((array.shape, array.dtype.str)).encode())
+                        fingerprint.update(array.tobytes())
+                digest = fingerprint.hexdigest()
+                if full is not None and digest != full[cycle - 1]["generated_digest"]:
+                    raise RuntimeError(f"Frozen teacher targets differ at cycle {cycle}")
             samples = trajectory if args.arm in ("trajectory", "matched") else collected
             if args.arm == "no-outcome":
                 samples = [sample._replace(on_terminal_path=False) for sample in samples]
@@ -159,7 +173,7 @@ def train_probzero(args, model, log):
             write_event(log, {
                 "arm": args.arm, "seed": args.seed, "cycle": cycle, "checkpoint": saved,
                 "positions": positions, "initialization": initialization, "games": cycle * args.games,
-                "generated_rows": len(collected), "played_rows": len(trajectory),
+                "generated_digest": digest, "generated_rows": len(collected), "played_rows": len(trajectory),
                 "training_rows": unique_rows, "trained_rows": len(samples), "updates": updates,
                 "cycle_updates": len(observed_steps), "root_actions_explored": float(np.mean(root_coverage)),
                 **losses,
