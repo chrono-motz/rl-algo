@@ -120,9 +120,9 @@ def train_probzero(args, model, log):
     positions = 0
     updates = 0
 
-    def count_positions(_, inputs):
+    def count_positions(predictor, inputs):
         nonlocal positions
-        if not model.training:
+        if not predictor.training:
             positions += inputs[0].shape[0]
 
     teacher = deepcopy(model) if args.frozen else model
