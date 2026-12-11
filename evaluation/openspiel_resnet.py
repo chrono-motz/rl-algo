@@ -61,6 +61,12 @@ def load_affine(module, params, permutation):
     load_tensor(module.bias, params["bias"])
 
 
+def hex_observation_nhwc(observation, board_size):
+    """Convert OpenSpiel's flat CHW observation to the Linen HWC grid."""
+    planes = np.asarray(observation, dtype=np.float32).reshape(3, board_size, board_size)
+    return np.ascontiguousarray(planes.transpose(1, 2, 0))
+
+
 class OpenSpielHexResNet(nn.Module):
     def __init__(self, shape, board_size, width, depth, outcome=True):
         super().__init__()
@@ -74,12 +80,12 @@ class OpenSpielHexResNet(nn.Module):
         self.outcome = Head(width, height, spatial_width, 1, 1) if outcome else None
 
     def observation(self, current_player_planes):
-        # Match the official flattened observation and Linen reshape exactly.
+        # Reconstruct OpenSpiel stone planes, then use channels-last spatial layout.
         current, other = current_player_planes.unbind(1)
         player_zero_turn = (current + other).sum(dim=(1, 2)).remainder(2) == 0
         x = torch.where(player_zero_turn[:, None, None], current, other)
         o = current + other - x
-        return torch.stack((x, o, 1 - x - o), dim=1).flatten(1)
+        return torch.stack((x, o, 1 - x - o), dim=-1)
 
     def predict_observations(self, observations):
         x = observations.reshape(-1, *self.shape).permute(0, 3, 1, 2)
@@ -106,11 +112,12 @@ class OpenSpielHexResNet(nn.Module):
 class NativeLearner:
     """Count cache misses and JIT the upstream inference mapping."""
 
-    def __init__(self, model):
+    def __init__(self, model, board_size):
         import jax
         import jax.numpy as jnp
 
         self.model = model
+        self.board_size = board_size
         self.positions = 0
         apply = model._state.apply_fn
 
@@ -129,7 +136,7 @@ class NativeLearner:
         state = self.model._state
         value, policy = self.predict(
             state.params, state.batch_stats,
-            np.asarray(observation, dtype=np.float32), np.asarray(legal, dtype=bool),
+            hex_observation_nhwc(observation, self.board_size), np.asarray(legal, dtype=bool),
         )
         self.positions += 1
         return np.asarray(value), np.asarray(policy)

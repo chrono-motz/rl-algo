@@ -1,4 +1,4 @@
-"""Train and evaluate the independent 5Ã—5 Hex learning curves."""
+"""Train and evaluate the independent 5Ãƒâ€”5 Hex learning curves."""
 
 import argparse
 from copy import deepcopy
@@ -13,7 +13,7 @@ from open_spiel.python.algorithms import mcts
 
 from config import Config
 from hex.game import HexState
-from evaluation.openspiel_resnet import NativeLearner, OpenSpielHexResNet
+from evaluation.openspiel_resnet import NativeLearner, OpenSpielHexResNet, hex_observation_nhwc
 from open_spiel.python.algorithms.alpha_zero import model_linen
 from training.self_play import self_play_trajectory
 from training.trainer import ReplayBuffer, train_network
@@ -27,25 +27,34 @@ SEEDS = (12345, 23456, 34567, 45678, 56789)
 
 
 def model_for_hex(outcome=True):
-    return OpenSpielHexResNet(hex_game().observation_tensor_shape(), BOARD, WIDTH, DEPTH, outcome)
+    return OpenSpielHexResNet((BOARD, BOARD, 3), BOARD, WIDTH, DEPTH, outcome)
 
 
 def upstream_model(seed, path=None):
     config = training_config()
     return model_linen.Model.build_model(
-        "resnet", tuple(hex_game().observation_tensor_shape()), BOARD * BOARD,
+        "resnet", (BOARD, BOARD, 3), BOARD * BOARD,
         WIDTH, DEPTH, config.weight_decay, config.learning_rate, path, seed,
     )
 
 
 def verify_predictor(upstream, port):
     game = hex_game()
+    assert tuple(game.observation_tensor_shape()) == (3, BOARD, BOARD)
+    assert port.stem[0].in_channels == 3
+    assert port.value.hidden.in_features == BOARD**2
+    assert [p.shape for p in port.value.parameters()] == [p.shape for p in port.outcome.parameters()]
+    probe = np.arange(3 * BOARD**2).reshape(3, BOARD, BOARD)
+    channels_last = hex_observation_nhwc(probe, BOARD)
+    for row in range(BOARD):
+        for col in range(BOARD):
+            np.testing.assert_array_equal(channels_last[row, col], probe[:, row, col])
     rng = np.random.default_rng(7523)
     for _ in range(3):
         state, native = game.new_initial_state(), HexState(BOARD)
         while not state.is_terminal():
             encoded = torch.from_numpy(native.encode()[None])
-            observation = np.asarray(state.observation_tensor(), dtype=np.float32)
+            observation = hex_observation_nhwc(state.observation_tensor(), BOARD)
             np.testing.assert_array_equal(port.observation(encoded)[0].numpy(), observation)
             mask = np.asarray(state.legal_actions_mask(), dtype=bool)
             ref_value, ref_policy = upstream.inference(observation, mask)
@@ -192,7 +201,7 @@ def train_alpha(args, model, upstream, log):
         r["seed"] != args.seed or r["initialization"] != initialization for r in reference
     ):
         raise ValueError("Full-tree reference differs in seed, run length or initialization")
-    alpha = NativeLearner(upstream)
+    alpha = NativeLearner(upstream, BOARD)
     evaluator = AlphaZeroEvaluator(hex_game(), alpha)
     bots = tuple(mcts.MCTSBot(
         hex_game(), 1.41, args.alpha_simulations, evaluator, solve=False,
@@ -210,7 +219,7 @@ def train_alpha(args, model, upstream, log):
                 games += 1
                 for state in trajectory.states:
                     replay.append(utils.TrainInput(
-                        observation=jnp.asarray(state.observation, dtype=jnp.float32),
+                        observation=jnp.asarray(hex_observation_nhwc(state.observation, BOARD)),
                         legals_mask=jnp.asarray(state.legals_mask, dtype=jnp.bool_),
                         policy=jnp.asarray(state.policy, dtype=jnp.float32),
                         value=jnp.asarray(trajectory.returns[0], dtype=jnp.float32),

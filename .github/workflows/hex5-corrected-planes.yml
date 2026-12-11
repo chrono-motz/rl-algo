@@ -1,0 +1,105 @@
+name: Corrected board layout 5x5 OpenSpiel comparison
+on:
+  push:
+    branches: [codex/hex-corrected-planes]
+    paths:
+      - .github/workflows/hex5-corrected-planes.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  JAX_PLATFORMS: cpu
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: |
+          python -m unittest discover -s tests -v
+          python -m evaluation.native_study verify --board 5
+          python -u -m evaluation.native_study train --board 5 --arm full --cycles 4 --games 20 --every 2 --output smoke/full
+          python -u -m evaluation.native_study train --board 5 --arm alpha --cycles 4 --every 2 --reference smoke/full --output smoke/alpha
+          python -u -m evaluation.native_study arena --arm alpha --smoke --reference smoke/full --comparison smoke/alpha --output smoke/arena.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-qualification
+          path: smoke
+  full:
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567, 45678, 56789]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: python -u -m evaluation.native_study train --arm full --seed ${{ matrix.seed }} --output result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-full-${{ matrix.seed }}
+          path: result
+  controls:
+    needs: full
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567, 45678, 56789]
+        arm: [alpha]
+    env:
+      SEED: ${{ matrix.seed }}
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-full-${{ matrix.seed }}
+          path: reference
+      - run: python -u -m evaluation.native_study train --arm "$ARM" --seed "$SEED" --reference reference --output result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-${{ matrix.arm }}-${{ matrix.seed }}
+          path: result
+  arena:
+    needs: controls
+    if: ${{ !cancelled() && needs.controls.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567, 45678, 56789]
+        arm: [alpha]
+    env:
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-full-${{ matrix.seed }}
+          path: reference
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-${{ matrix.arm }}-${{ matrix.seed }}
+          path: opponent
+      - run: |
+          mkdir arena
+          python -u -m evaluation.native_study arena --arm "$ARM" --seed ${{ matrix.seed }} --reference reference --comparison opponent --output arena/by-positions.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-arena-${{ matrix.arm }}-${{ matrix.seed }}
+          path: arena
