@@ -1,0 +1,12 @@
+name: Install native benchmark dependencies
+description: Install the pinned CPU learner and PyTorch for the ProbZero trainer
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - shell: bash
+      run: |
+        python -m pip install -r requirements_aqua.txt
+        python -m pip install torch --index-url https://download.pytorch.org/whl/cpu

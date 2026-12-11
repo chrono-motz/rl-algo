@@ -1,0 +1,189 @@
+name: Native OpenSpiel Hex study
+on:
+  push:
+    branches: [codex/native-openspiel-study]
+    paths:
+      - evaluation/native_study.py
+      - evaluation/openspiel_resnet.py
+      - .github/workflows/native-openspiel-study.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  JAX_PLATFORMS: cpu
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: |
+          python -m unittest discover -s tests -v
+          for board in 4 5 7 9; do
+            python -m evaluation.native_study verify --board "$board"
+          done
+          python -u -m evaluation.native_study train --board 5 --arm full --cycles 4 --games 20 --every 2 --output smoke/full
+          python -u -m evaluation.native_study train --board 5 --arm matched --cycles 4 --games 20 --every 2 --reference smoke/full --output smoke/matched
+          python -u -m evaluation.native_study train --board 5 --arm alpha --cycles 4 --every 2 --reference smoke/full --output smoke/alpha
+          python -u -m evaluation.native_study arena --arm alpha --smoke --reference smoke/full --comparison smoke/alpha --output smoke/arena.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-qualification
+          path: smoke
+  full:
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567, 45678, 56789]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: python -u -m evaluation.native_study train --arm full --seed ${{ matrix.seed }} --output result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-full-${{ matrix.seed }}
+          path: result
+  controls:
+    needs: full
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567, 45678, 56789]
+        arm: [alpha, trajectory, matched]
+    env:
+      SEED: ${{ matrix.seed }}
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-full-${{ matrix.seed }}
+          path: reference
+      - run: python -u -m evaluation.native_study train --arm "$ARM" --seed "$SEED" --reference reference --output result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-${{ matrix.arm }}-${{ matrix.seed }}
+          path: result
+  arena:
+    needs: controls
+    if: ${{ !cancelled() && needs.controls.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567, 45678, 56789]
+        arm: [alpha, trajectory, matched]
+    env:
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-full-${{ matrix.seed }}
+          path: reference
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-${{ matrix.arm }}-${{ matrix.seed }}
+          path: opponent
+      - run: |
+          mkdir arena
+          python -u -m evaluation.native_study arena --arm "$ARM" --seed ${{ matrix.seed }} --reference reference --comparison opponent --output arena/by-positions.jsonl
+          if [ "$ARM" = matched ]; then
+            python -u -m evaluation.native_study arena --arm matched --seed ${{ matrix.seed }} --equal-cycle --final-only --reference reference --comparison opponent --output arena/equal-steps-final.jsonl
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-arena-${{ matrix.arm }}-${{ matrix.seed }}
+          path: arena
+  scale-pilots:
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [7, 9]
+        include:
+          - board: 7
+            particles: 24
+            simulations: 80
+          - board: 9
+            particles: 32
+            simulations: 120
+    env:
+      BOARD: ${{ matrix.board }}
+      PARTICLES: ${{ matrix.particles }}
+      SIMULATIONS: ${{ matrix.simulations }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: |
+          python -u -m evaluation.native_study train --board "$BOARD" --particles "$PARTICLES" --arm full --cycles 10 --games 10 --output pilot/full
+          python -u -m evaluation.native_study train --board "$BOARD" --alpha-simulations "$SIMULATIONS" --arm alpha --cycles 10 --reference pilot/full --output pilot/alpha
+          python -u -m evaluation.native_study arena --board "$BOARD" --arm alpha --final-only --arena-budgets 80 160 --reference pilot/full --comparison pilot/alpha --output pilot/arena.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-pilot-${{ matrix.board }}
+          path: pilot
+  mechanism:
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [full, no-bootstrap, no-outcome]
+        seed: [12345, 23456, 34567]
+    env:
+      ARM: ${{ matrix.arm }}
+      SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: |
+          python -u -m evaluation.native_study train --board 4 --arm "$ARM" --seed "$SEED" --cycles 40 --games 16 --output diagnostics/checkpoints
+          python -u -m evaluation.native_study diagnostics --board 4 --reference diagnostics/checkpoints --output diagnostics/heads.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-mechanism-${{ matrix.arm }}-${{ matrix.seed }}
+          path: diagnostics
+  frozen:
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456, 34567]
+    env:
+      SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: |
+          python -u -m evaluation.native_study train --frozen --seed "$SEED" --arm full --cycles 20 --games 12 --output frozen/full
+          python -u -m evaluation.native_study train --frozen --seed "$SEED" --arm matched --cycles 20 --games 12 --reference frozen/full --output frozen/matched
+          python -u -m evaluation.native_study arena --arm matched --seed "$SEED" --equal-cycle --reference frozen/full --comparison frozen/matched --output frozen/arena.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-frozen-${{ matrix.seed }}
+          path: frozen
