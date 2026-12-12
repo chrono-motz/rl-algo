@@ -1,0 +1,65 @@
+name: Hex5 paired sqrt versus linear visits
+on:
+  push:
+    branches: [codex/hex5-sqrt-dec12]
+    paths: [.github/workflows/hex5-sqrt.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  JAX_PLATFORMS: cpu
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [27183, 31415, 41421, 57721, 61803]
+        variant: [base, sqrt]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: python -u -m evaluation.native_study train --board 5 --arm full --pilot ${{ matrix.variant }} --seed ${{ matrix.seed }} --cycles 100 --every 10 --games 20 --position-budget 2000000 --output result
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hex5-${{ matrix.variant }}-${{ matrix.seed }}
+          path: result
+          retention-days: 14
+  arena:
+    needs: train
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [27183, 31415, 41421, 57721, 61803]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex5-base-${{ matrix.seed }}
+          path: base
+      - uses: actions/download-artifact@v4
+        with:
+          name: hex5-sqrt-${{ matrix.seed }}
+          path: sqrt
+      - run: |
+          python -u -m evaluation.native_study arena --board 5 --arm full --seed ${{ matrix.seed }} --reference sqrt --comparison base --final-only --final-pair --arena-budgets 80 --output arena.jsonl
+          python - <<'PY'
+          import json
+          r = json.load(open('arena.jsonl'))
+          assert len(r['games']) == 122
+          for key in ['full_positions', 'opponent_positions']:
+              assert 2000000 <= r[key] < 2005000
+          print("sqrt wins", r['full_wins'], "of 122")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex5-arena-${{ matrix.seed }}
+          path: arena.jsonl

@@ -129,6 +129,7 @@ def train_probzero(args, model, log):
     optimizer = torch.optim.Adam(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
     repeat_rng = np.random.default_rng(args.seed + 100_000)
     positions = 0
+    games = 0
     updates = 0
 
     def count_positions(predictor, inputs):
@@ -146,8 +147,13 @@ def train_probzero(args, model, log):
                 played_keys = set(played)
                 trajectory.extend(sample for key, sample in zip(keys, samples) if key in played_keys)
 
+            # Whole games only. Keep the normal cycle size until the final cycle.
             for _ in range(args.games):
                 collected.extend(self_play_trajectory(teacher, config, observe_game=observe))
+                games += 1
+                if args.position_budget and positions >= args.position_budget:
+                    break
+            reached = bool(args.position_budget and positions >= args.position_budget)
             digest = None
             if args.frozen:
                 fingerprint = sha256()
@@ -178,12 +184,12 @@ def train_probzero(args, model, log):
             if full is not None and len(observed_steps) != full[cycle - 1]["cycle_updates"]:
                 raise RuntimeError("Optimizer updates did not match the full-tree arm")
             updates += len(observed_steps)
-            saved = cycle % args.every == 0 or cycle == args.cycles
+            saved = reached or cycle % args.every == 0 or cycle == args.cycles
             if saved:
                 checkpoint(args.output, cycle, model)
             write_event(log, {
                 "arm": args.arm, "seed": args.seed, "cycle": cycle, "checkpoint": saved,
-                "positions": positions, "initialization": initialization, "games": cycle * args.games,
+                "positions": positions, "initialization": initialization, "games": games,
                 "pilot": args.pilot,
                 "comparisons": sum(int(s.policy_mask.sum() >= 2) for s in collected),
                 "terminal_rows": sum(int(s.on_terminal_path) for s in collected),
@@ -192,6 +198,10 @@ def train_probzero(args, model, log):
                 "cycle_updates": len(observed_steps), "root_actions_explored": float(np.mean(root_coverage)),
                 **losses,
             })
+            if reached:
+                return
+    if args.position_budget:
+        raise RuntimeError("Cycle limit reached before position budget")
 
 
 def train_alpha(args, model, upstream, log):
@@ -345,6 +355,8 @@ def evaluate_curves(args):
             if not row["checkpoint"]:
                 continue
             anchor = min(other_anchors, key=lambda entry: abs(entry["positions"] - row["positions"]))
+            if args.final_pair and row["cycle"] == full[-1]["cycle"]:
+                anchor = other_anchors[-1]
             models = [model_for_hex(), model_for_hex()]
             if args.equal_cycle:
                 anchor = next(r for r in other_anchors if r["cycle"] == row["cycle"])
@@ -429,6 +441,7 @@ def main():
     parser.add_argument("--pilot", choices=PILOTS, default="base")
     parser.add_argument("--arm", choices=ARMS)
     parser.add_argument("--seed", type=int, default=12345)
+    parser.add_argument("--position-budget", type=int, default=0)
     parser.add_argument("--cycles", type=int, default=100)
     parser.add_argument("--games", type=int, default=20)
     parser.add_argument("--every", type=int, default=5)
@@ -444,9 +457,12 @@ def main():
     parser.add_argument("--arena-budgets", type=int, nargs="+", default=(80, 40, 160))
     parser.add_argument("--frozen", action="store_true")
     parser.add_argument("--equal-cycle", action="store_true")
+    parser.add_argument("--final-pair", action="store_true")
     parser.add_argument("--final-only", action="store_true")
     parser.add_argument("--cross-seed", action="store_true")
     args = parser.parse_args()
+    if args.position_budget and (args.position_budget < 0 or args.arm != "full" or args.operation != "train"):
+        parser.error("--position-budget requires full training and a positive count")
     BOARD, WIDTH, DEPTH = args.board, args.width, args.depth
     if args.operation != "verify" and args.output is None:
         parser.error("--output is required")
