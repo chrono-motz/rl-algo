@@ -63,6 +63,7 @@ class Config:
     explored_policy_targets: bool = False
     binary_hex_targets: bool = False
     sqrt_visits: bool = False
+    visit_power: float = 1.0
     double_bce: bool = False
     refresh_graph: bool = False
     expansion_mix: float = 0.0

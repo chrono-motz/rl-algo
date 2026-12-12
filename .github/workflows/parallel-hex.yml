@@ -1,0 +1,77 @@
+name: Parallel Hex weighting and OpenSpiel comparison
+on:
+  push:
+    branches: [codex/parallel-dec12]
+    paths: [.github/workflows/parallel-hex.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  JAX_PLATFORMS: cpu
+jobs:
+  pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [10231, 20543, 30859, 41161, 51473]
+    env:
+      SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: python -m evaluation.native_study verify --board 5 --seed "$SEED"
+      - name: Concurrent learners with independent budgets
+        run: |
+          mkdir results
+          python -u -m evaluation.native_study train --board 5 --arm alpha --seed "$SEED" --cycles 5 --interval 1000000 --output results/alpha &
+          az=$!
+          python -u -m evaluation.native_study train --board 5 --arm full --pilot sqrt --seed "$SEED" --cycles 200 --position-budget 5000000 --interval 1000000 --output results/sqrt &
+          pz=$!
+          wait "$az"
+          wait "$pz"
+      - name: Shared PUCT on paired starts
+        run: |
+          python -u -m evaluation.native_study arena --arm alpha --board 5 --seed "$SEED" --interval 1000000 --reference results/sqrt --comparison results/alpha --output results/arena.jsonl
+          python - <<'PY'
+          import json
+          rows = [json.loads(line) for line in open('results/arena.jsonl')]
+          assert len(rows) == 7 and all(len(r['games']) == 122 for r in rows)
+          for r in rows:
+              for ply in (1, 5, 10, 15):
+                  games = [g for g in r['games'] if len(g['opening']) == ply]
+                  print(r['full_positions'], r['opponent_positions'], r['simulations'], ply, sum(g['full_win'] for g in games), len(games))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-${{ matrix.seed }}
+          path: |
+            results/**/*.pt
+            results/**/*.jsonl
+            results/arena.jsonl
+          retention-days: 14
+  exponent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [61013, 71023, 81031]
+        variant: [uniform, quarter, sqrt, threequarter, base]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - run: |
+          python -u -m evaluation.native_study train --board 4 --arm full --pilot ${{ matrix.variant }} --seed ${{ matrix.seed }} --cycles 80 --position-budget 600000 --interval 100000 --games 16 --output result
+          python -u -m evaluation.pilot_score result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exponent-${{ matrix.seed }}-${{ matrix.variant }}
+          path: result
+          retention-days: 14

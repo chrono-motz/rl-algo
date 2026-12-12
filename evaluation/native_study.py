@@ -140,6 +140,7 @@ def train_probzero(args, model, log):
     teacher = deepcopy(model) if args.frozen else model
     with teacher.register_forward_pre_hook(count_positions):
         for cycle in range(1, args.cycles + 1):
+            before = positions
             collected, trajectory = [], []
             root_coverage = []
             def observe(nodes, played, counts, keys, samples):
@@ -151,6 +152,8 @@ def train_probzero(args, model, log):
             for _ in range(args.games):
                 collected.extend(self_play_trajectory(teacher, config, observe_game=observe))
                 games += 1
+                if args.interval and positions // args.interval > before // args.interval:
+                    break
                 if args.position_budget and positions >= args.position_budget:
                     break
             reached = bool(args.position_budget and positions >= args.position_budget)
@@ -185,6 +188,8 @@ def train_probzero(args, model, log):
                 raise RuntimeError("Optimizer updates did not match the full-tree arm")
             updates += len(observed_steps)
             saved = reached or cycle % args.every == 0 or cycle == args.cycles
+            if args.interval:
+                saved = reached or positions // args.interval > before // args.interval
             if saved:
                 checkpoint(args.output, cycle, model)
             write_event(log, {
@@ -211,11 +216,16 @@ def train_alpha(args, model, upstream, log):
     from open_spiel.python.utils.file_logger import FileLogger
 
     initialization = initial_digest(model)
-    reference = read_cycles(args.reference)
-    if len(reference) != args.cycles or any(
-        r["seed"] != args.seed or r["initialization"] != initialization for r in reference
-    ):
-        raise ValueError("Full-tree reference differs in seed, run length or initialization")
+    if args.interval:
+        # Independent, predeclared targets let both learners start at once.
+        reference = [dict(cycle=i, checkpoint=True, positions=i * args.interval)
+                     for i in range(1, args.cycles + 1)]
+    else:
+        reference = read_cycles(args.reference)
+        if len(reference) != args.cycles or any(
+            r["seed"] != args.seed or r["initialization"] != initialization for r in reference
+        ):
+            raise ValueError("Full-tree reference differs in seed, run length or initialization")
     alpha = NativeLearner(upstream, BOARD)
     evaluator = AlphaZeroEvaluator(hex_game(), alpha)
     bots = tuple(mcts.MCTSBot(
@@ -358,6 +368,11 @@ def evaluate_curves(args):
             if args.final_pair and row["cycle"] == full[-1]["cycle"]:
                 anchor = other_anchors[-1]
             models = [model_for_hex(), model_for_hex()]
+            if args.interval:
+                if row["positions"] // args.interval != anchor["positions"] // args.interval:
+                    raise ValueError("Mismatched budget intervals")
+                if abs(anchor["positions"] - row["positions"]) > 0.01 * anchor["positions"]:
+                    raise ValueError("Budget gap exceeds 1 percent")
             if args.equal_cycle:
                 anchor = next(r for r in other_anchors if r["cycle"] == row["cycle"])
                 if args.arm == "matched" and row["updates"] != anchor["updates"]:
@@ -426,6 +441,9 @@ def exact_diagnostics(args):
 
 PILOTS = {
     "base": {},
+    "uniform": {"visit_power": 0.0},
+    "quarter": {"visit_power": 0.25},
+    "threequarter": {"visit_power": 0.75},
     "sqrt": {"sqrt_visits": True},
     "bce": {"double_bce": True},
     "odds": {"temperature": 0.5},
@@ -441,6 +459,7 @@ def main():
     parser.add_argument("--pilot", choices=PILOTS, default="base")
     parser.add_argument("--arm", choices=ARMS)
     parser.add_argument("--seed", type=int, default=12345)
+    parser.add_argument("--interval", type=int, default=0)
     parser.add_argument("--position-budget", type=int, default=0)
     parser.add_argument("--cycles", type=int, default=100)
     parser.add_argument("--games", type=int, default=20)

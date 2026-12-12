@@ -283,7 +283,7 @@ def _extract_samples(
             search_policy=search_policy,
             value_logit=node.v_target if config.outcome_value_bootstrap else node.v,
             outcome_logit=node.z,
-            weight=math.sqrt(node.visits) if config.sqrt_visits else float(node.visits),
+            weight=math.sqrt(node.visits) if config.sqrt_visits else float(node.visits) ** config.visit_power,
             legal_mask=legal_mask,
             on_terminal_path=node.on_terminal_path,
             policy_mask=policy_mask,
