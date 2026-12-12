@@ -61,16 +61,19 @@ def route_particles(
         eval_queue: Accumulates newly expanded nodes needing NN evaluation.
         tau: Temperature (used if needed; primary routing uses prior).
     """
-    if V <= 0 or node.is_terminal:
+    if V <= 0:
         return 0
+    if node.is_terminal:
+        # Count revisits here and propagate their volume to the ancestors.
+        node.visits += V
+        return V
 
     if not node.is_instantiated:
         if node not in eval_queue:
             eval_queue.append(node)
         return 0
 
-    # Known terminals remain available for backups and play, but require no search.
-    explored = [a for a in node.explored_actions if not node.children[a].is_terminal]
+    explored = node.explored_actions
     unexplored = node.unexplored_actions
     if not explored and not unexplored:
         return 0

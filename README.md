@@ -14,8 +14,8 @@ This is the Python Hex implementation of [ProbZero for Othello](https://github.c
 
 During a game, ProbZero reuses the explored subtree after playing a move. It also keeps the original root so that training can revisit alternatives after the game. Different move orders that reach the same state can share a node. The resulting structure is a directed acyclic graph.
 
-1. **Allocate search.** Send a batch of particles down the graph. Each particle represents a unit of search budget. Sample how many go to each explored nonterminal child and how many go to a shared bucket for unexplored actions.
-2. **Expand alternatives.** Spend the bucket on distinct new actions in descending prior order. Evaluate new nonterminal leaves together. Known terminal children remain available when backing up values and choosing moves, but receive no more particles.
+1. **Allocate search.** Send a batch of particles down the graph. Each particle represents a unit of search budget. Sample how many go to each explored child and how many go to a shared bucket for unexplored actions.
+2. **Expand alternatives.** Spend the bucket on distinct new actions in descending prior order. Evaluate new nonterminal leaves together. Particles reaching a known terminal stop there and count toward visits at that terminal and along the path back to the root. They require no further network evaluation.
 3. **Revise the policy.** Compare the explored children by their search values. Redistribute the probability mass already assigned to those actions. Unexplored actions retain their prior mass.
 4. **Play and repeat.** Sample a move from the revised distribution restricted to explored actions. Advance the root and continue until the game ends.
 5. **Extract training examples.** Walk the graph from the original root, visiting each node once. Keep evaluated nonterminal states that pass the visit threshold and have an explored child. The played trajectory is a subset of this data.
@@ -130,6 +130,8 @@ The [driver](evaluation/native_study.py) uses OpenSpiel's game generation, repla
 ## Results
 
 [Corrected 5×5 experiment](https://github.com/chrono-motz/rl-algo/actions/runs/48798258742) · [Source at e484555](https://github.com/chrono-motz/rl-algo/tree/e484555551f1bf9c68477f50c39524df4251558d)
+
+That experiment excluded known terminal children from particle routing. To reproduce the tables below, use commit `e484555`. The current version restores terminal revisits.
 
 Five paired seeds trained for 100 ProbZero cycles, about five million neural evaluations per learner per seed. Each checkpoint used 25 one-move openings and 36 sampled midgames, with both seat assignments per position. The primary arena used 80 PUCT simulations per move.
 

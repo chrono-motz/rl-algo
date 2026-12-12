@@ -29,7 +29,7 @@ class HexSolverTests(unittest.TestCase):
                 for a in state.get_legal_actions()
             })
 
-    def test_known_terminal_remains_explored_but_gets_no_particles(self):
+    def test_terminal_revisits_count_without_redirecting_particles(self):
         state = HexState(3)
         for action in (0, 1, 3, 2):
             state = state.apply(action)
@@ -41,12 +41,17 @@ class HexSolverTests(unittest.TestCase):
         root.children[6].is_instantiated = True
         self.assertTrue(root.children[6].is_terminal)
         counts = {}
-        self.assertEqual(route_particles(root, 8, {}, [], edge_counts=counts), 0)
+        root.children[6].visits = 1
+        self.assertEqual(route_particles(root, 8, {}, [], edge_counts=counts), 8)
+        self.assertEqual(root.children[6].visits, 9)
+        self.assertEqual(root.visits, 8)
         self.assertEqual(root.explored_actions, [6])
         self.assertEqual(root.get_search_policy()[6], 1.0)
-        self.assertEqual(counts, {})
+        self.assertEqual(counts, {(root.state.hash(), 6): 8})
         root.children[7] = SearchNode(state.apply(7))
         queue = []
-        route_particles(root, 8, {}, queue, edge_counts=counts)
-        self.assertEqual(queue, [root.children[7]])
-        self.assertEqual(counts, {(root.state.hash(), 7): 1})
+        self.assertEqual(route_particles(root, 8, {}, queue, edge_counts=counts), 8)
+        self.assertEqual(queue, [])
+        self.assertEqual(root.children[6].visits, 17)
+        self.assertEqual(root.visits, 16)
+        self.assertEqual(counts, {(root.state.hash(), 6): 16})
