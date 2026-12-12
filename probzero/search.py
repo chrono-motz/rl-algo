@@ -45,6 +45,7 @@ def route_particles(
     eval_queue: List[SearchNode],
     tau: float = 1.0,
     *,
+    expansion_mix: float = 0.0,
     edge_counts: Optional[Dict[Tuple[int, int], int]] = None,
 ):
     """
@@ -120,7 +121,7 @@ def route_particles(
                 edge_counts[key] = edge_counts.get(key, 0) + v_count
             vol += route_particles(
                 node.children[action], v_count,
-                transposition_table, eval_queue, tau, edge_counts=edge_counts
+                transposition_table, eval_queue, tau, expansion_mix=expansion_mix, edge_counts=edge_counts
             )
 
     # ── Expand from unexplored bucket ────────────────────────────────────
@@ -130,6 +131,12 @@ def route_particles(
 
         # Pop the top V_bucket actions
         to_expand = sorted_unexplored[:V_bucket]
+        if expansion_mix and V_bucket < len(unexplored):
+            # Each slot chooses the current best or a random remaining move.
+            to_expand = []
+            for _ in range(V_bucket):
+                index = np.random.randint(len(sorted_unexplored)) if np.random.random() < expansion_mix else 0
+                to_expand.append(sorted_unexplored.pop(index))
 
         vol += len(to_expand)
 
@@ -292,6 +299,7 @@ def execute_simulation_batch(
     device: str = "cpu",
     *,
     binary_hex_targets: bool = False,
+    expansion_mix: float = 0.0,
     edge_counts: Optional[Dict[Tuple[int, int], int]] = None,
 ):
     """
@@ -315,7 +323,7 @@ def execute_simulation_batch(
     eval_queue: List[SearchNode] = []
 
     # 1. Top-down routing
-    route_particles(root, V, transposition_table, eval_queue, tau, edge_counts=edge_counts)
+    route_particles(root, V, transposition_table, eval_queue, tau, expansion_mix=expansion_mix, edge_counts=edge_counts)
 
     if not eval_queue:
         # All particles went to already-instantiated nodes

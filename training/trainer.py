@@ -145,7 +145,7 @@ def train_network(
             # Map targets to probability space, use logits-based BCE for
             # numerical stability (handles extreme logit values gracefully)
             # sigmoid(2x) = (1 + tanh(x)) / 2 in the binary Hex representation.
-            logit_scale = 2.0 if config.binary_hex_targets else 1.0
+            logit_scale = 2.0 if config.binary_hex_targets or config.double_bce else 1.0
             p_v = torch.sigmoid(logit_scale * target_values)
 
             # F.binary_cross_entropy_with_logits is stable: it uses

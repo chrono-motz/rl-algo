@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from hex.game import HexState, HexGame
 from probzero.node import SearchNode
 from probzero.search import (
-    execute_simulation_batch, safe_arctanh, search_action_weights
+    backpropagate_search, execute_simulation_batch, safe_arctanh, search_action_weights
 )
 from config import Config
 
@@ -41,6 +41,7 @@ def compute_target_outcomes(
     visited: Optional[Set[int]] = None,
     *,
     binary_hex_targets: bool = False,
+    refresh_graph: bool = False,
 ):
     """
     Phase 3: Propagate ground-truth outcome targets (z) up terminal paths.
@@ -74,13 +75,13 @@ def compute_target_outcomes(
     explored = node.explored_actions
     for action in explored:
         child = node.children[action]
-        if binary_hex_targets or child.on_terminal_path:
+        if refresh_graph or binary_hex_targets or child.on_terminal_path:
             compute_target_outcomes(
-                child, tau, visited, binary_hex_targets=binary_hex_targets,
+                child, tau, visited, binary_hex_targets=binary_hex_targets, refresh_graph=refresh_graph,
             )
 
     terminal_children = [a for a in explored if node.children[a].on_terminal_path]
-    if binary_hex_targets:
+    if refresh_graph or binary_hex_targets:
         # A transposition can acquire another parent after the terminal flag
         # was first propagated. Recompute reachability through explored edges.
         node.on_terminal_path = bool(terminal_children)
@@ -171,7 +172,7 @@ def self_play_trajectory(
                 terminal_logit=config.terminal_logit,
                 device=device,
                 binary_hex_targets=config.binary_hex_targets,
-                edge_counts=edge_counts,
+                edge_counts=edge_counts, expansion_mix=config.expansion_mix,
             )
 
         # Sample action from the updated search policy
@@ -216,8 +217,12 @@ def self_play_trajectory(
             raise RuntimeError(f"Chosen action {action} not found in root children. ")
 
     # ── Post-game: Compute ground-truth outcomes along terminal paths ────
+    if config.refresh_graph:
+        backpropagate_search(original_root, config.temperature,
+                             binary_hex_targets=config.binary_hex_targets)
     compute_target_outcomes(
         original_root, config.temperature, binary_hex_targets=config.binary_hex_targets,
+        refresh_graph=config.refresh_graph,
     )
 
     # ── Extract full-tree dataset ────────────────────────────────────────
@@ -278,7 +283,7 @@ def _extract_samples(
             search_policy=search_policy,
             value_logit=node.v_target if config.outcome_value_bootstrap else node.v,
             outcome_logit=node.z,
-            weight=float(node.visits),
+            weight=math.sqrt(node.visits) if config.sqrt_visits else float(node.visits),
             legal_mask=legal_mask,
             on_terminal_path=node.on_terminal_path,
             policy_mask=policy_mask,

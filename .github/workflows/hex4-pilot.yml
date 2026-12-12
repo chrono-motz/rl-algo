@@ -1,0 +1,37 @@
+name: Hex4 three-head pilot
+on:
+  push:
+    branches: [codex/hex4-pilot-dec12]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  JAX_PLATFORMS: cpu
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12345, 23456]
+        variant: [base, sqrt, bce, odds, refresh, mix]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/native-cpu
+      - name: Train and evaluate
+        env:
+          VARIANT: ${{ matrix.variant }}
+          SEED: ${{ matrix.seed }}
+        run: |
+          python -u -m evaluation.native_study train --board 4 --arm full --pilot "$VARIANT" --seed "$SEED" --cycles 30 --games 16 --every 5 --output result
+          python -u -m evaluation.pilot_score result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hex4-${{ matrix.variant }}-${{ matrix.seed }}
+          path: result
+          retention-days: 14

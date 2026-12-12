@@ -62,6 +62,10 @@ class Config:
     normalize_outcome_weights: bool = False
     explored_policy_targets: bool = False
     binary_hex_targets: bool = False
+    sqrt_visits: bool = False
+    double_bce: bool = False
+    refresh_graph: bool = False
+    expansion_mix: float = 0.0
 
     @property
     def action_size(self) -> int:

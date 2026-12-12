@@ -117,6 +117,8 @@ def repeat_to_size(samples, count, rng):
 def train_probzero(args, model, log):
     config = training_config()
     config.num_particles = args.particles
+    for key, value in PILOTS[args.pilot].items():
+        setattr(config, key, value)
     if args.arm == "no-bootstrap":
         config.outcome_value_bootstrap = False
     full = read_cycles(args.reference) if args.arm == "matched" else None
@@ -182,6 +184,9 @@ def train_probzero(args, model, log):
             write_event(log, {
                 "arm": args.arm, "seed": args.seed, "cycle": cycle, "checkpoint": saved,
                 "positions": positions, "initialization": initialization, "games": cycle * args.games,
+                "pilot": args.pilot,
+                "comparisons": sum(int(s.policy_mask.sum() >= 2) for s in collected),
+                "terminal_rows": sum(int(s.on_terminal_path) for s in collected),
                 "generated_digest": digest, "generated_rows": len(collected), "played_rows": len(trajectory),
                 "training_rows": unique_rows, "trained_rows": len(samples), "updates": updates,
                 "cycle_updates": len(observed_steps), "root_actions_explored": float(np.mean(root_coverage)),
@@ -407,10 +412,21 @@ def exact_diagnostics(args):
                 })
 
 
+PILOTS = {
+    "base": {},
+    "sqrt": {"sqrt_visits": True},
+    "bce": {"double_bce": True},
+    "odds": {"temperature": 0.5},
+    "refresh": {"refresh_graph": True},
+    "mix": {"expansion_mix": 0.1},
+}
+
+
 def main():
     global BOARD, WIDTH, DEPTH
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("train", "arena", "verify", "diagnostics"))
+    parser.add_argument("--pilot", choices=PILOTS, default="base")
     parser.add_argument("--arm", choices=ARMS)
     parser.add_argument("--seed", type=int, default=12345)
     parser.add_argument("--cycles", type=int, default=100)
